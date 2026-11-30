@@ -30,7 +30,7 @@ export function HomeAccessPanel({ profiles, apiKey, keyError, ready, copiedField
   return (
     <section className="panel surface-panel home-access-panel" aria-labelledby="home-access-title">
       <div className="home-panel-heading">
-        <div><h2 id="home-access-title">{t('home.access.title')}</h2><p>{t('home.access.description')}</p></div>
+        <div><h2 id="home-access-title">{t('home.access.title')}</h2></div>
         <span className={`home-connection-state ${ready ? 'ready' : ''}`}>
           <span aria-hidden="true" />{t(ready ? 'kernel.access.connectable' : 'kernel.access.waiting')}
         </span>
@@ -64,9 +64,21 @@ export function HomeAccessPanel({ profiles, apiKey, keyError, ready, copiedField
             <button type="button" className={`icon-button quiet ghost small-button ${copiedKey ? 'copied' : ''}`} onClick={() => void onCopy(apiKey, 'home:apikey')}
               aria-label={t(copiedKey ? 'config.notice.keyCopied' : 'config.keys.copy')} title={t(copiedKey ? 'config.notice.keyCopied' : 'config.keys.copy')}
             >{copiedKey ? <Check size={16} /> : <Copy size={16} />}</button>
-          </> : <span className={keyError ? 'home-field-error' : 'home-field-empty'}>
-            {t(keyError ? 'common.detectionFailed' : apiKey === null ? 'kernel.access.noConfiguredKey' : 'common.loading')}
-          </span>}
+          </> : <>
+            <span className={keyError ? 'home-field-error' : 'home-field-empty'}>
+              {t(keyError ? 'common.detectionFailed' : apiKey === null ? 'kernel.access.noConfiguredKey' : 'common.loading')}
+            </span>
+            {apiKey === null && !keyError ? (
+              <button
+                type="button"
+                className="link-button home-inline-link"
+                onClick={() => window.dispatchEvent(new CustomEvent('app:navigate', { detail: 'config' }))}
+              >
+                {t('ui.ux.homeCreateKey')}
+                <ArrowUpRight size={13} aria-hidden="true" />
+              </button>
+            ) : null}
+          </>}
         </div>
       </div>
     </section>

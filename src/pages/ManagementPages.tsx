@@ -1,5 +1,8 @@
 import { Notice } from '../components/Notice';
-import { getOAuthStatus, startOAuthLogin, openOAuthUrl, submitOAuthCallback, listOAuthBrowsers } from '../services/oauth';
+import {
+  getOAuthStatus, startOAuthLogin, openOAuthUrl, submitOAuthCallback, listOAuthBrowsers,
+  loadOAuthBrowserPreference, saveOAuthBrowserPreference, NO_AUTO_OPEN_BROWSER_ID,
+} from '../services/oauth';
 import type { OAuthBrowserOption } from '../services/oauth';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -20,11 +23,13 @@ import {
 import antigravityIcon from '../assets/icons/antigravity.svg';
 import claudeIcon from '../assets/icons/claude.svg';
 import codexIcon from '../assets/icons/codex.svg';
+import copilotIcon from '../assets/icons/copilot.svg';
 import grokIcon from '../assets/icons/grok.svg';
 import devinIcon from '../assets/icons/devin.svg';
 import kimiIcon from '../assets/icons/kimi-light.svg';
 import metaIcon from '../assets/icons/meta.svg';
 import { useI18n } from '../i18n';
+import { useRuntimeCapabilities } from '../services/platform';
 import { usePrivacyMask } from '../privacy';
 import { FloatingNotice, useAppNotice } from '../appNotice';
 import { oauthSubpages, type OAuthSubpage } from '../oauthNavigation';
@@ -37,7 +42,6 @@ import {
 } from '../services/authFiles';
 import { managementApi, responseList } from '../services/managementApi';
 import { createOAuthLoginSuccessCache } from '../services/oauthLoginState';
-import { AuthFileManagementPage } from './AuthFileManagementPage';
 import { validateDevinCallback } from '../services/devinOAuth';
 import { Tabs } from '../components/Tabs';
 import { PluginOAuthProviders } from './PluginOAuthProviders';
@@ -46,7 +50,7 @@ import { VertexLoginCard } from './VertexLoginCard';
 import { Select } from '../components/Select';
 import { AcpAccessPage } from './AcpAccessPage';
 
-type OAuthProviderId = 'codex' | 'claude' | 'antigravity' | 'kimi' | 'xai' | 'devin' | 'meta';
+type OAuthProviderId = 'codex' | 'claude' | 'antigravity' | 'kimi' | 'xai' | 'devin' | 'copilot' | 'meta';
 type OAuthFlowStatus = 'idle' | 'waiting' | 'success' | 'error';
 
 type OAuthProviderState = {
@@ -70,6 +74,7 @@ const oauthProviders = [
   { id: 'kimi' as const, name: 'Kimi OAuth', icon: kimiIcon },
   { id: 'xai' as const, name: 'xAI OAuth', icon: grokIcon },
   { id: 'devin' as const, name: 'Devin OAuth', icon: devinIcon },
+  { id: 'copilot' as const, name: 'GitHub Copilot OAuth', icon: copilotIcon },
   { id: 'meta' as const, name: 'Muse (Meta) OAuth', icon: metaIcon },
 ];
 
@@ -83,8 +88,6 @@ const OAUTH_CALLBACK_SUPPORTED = new Set<OAuthProviderId>([
 const BUILTIN_OAUTH_PROVIDER_IDS = oauthProviders.map(provider => provider.id);
 const XAI_CALLBACK_URL = 'http://127.0.0.1:56121/callback';
 const OAUTH_POLL_INTERVAL_MS = 3000;
-const OAUTH_BROWSER_STORAGE_KEY = 'easy-cli-proxy-api.oauth-browser.v3';
-const NO_AUTO_OPEN_BROWSER_ID = 'none';
 const OAUTH_ACCOUNT_PREVIEW_LIMIT = 3;
 const oauthLoginSuccessCache = createOAuthLoginSuccessCache<OAuthProviderId>();
 
@@ -99,14 +102,6 @@ const resolveOAuthBrowserSelection = (
     ?? NO_AUTO_OPEN_BROWSER_ID;
 };
 
-const loadOAuthBrowserPreference = (): string => {
-  try {
-    return window.localStorage.getItem(OAUTH_BROWSER_STORAGE_KEY)?.trim() || '';
-  } catch {
-    return '';
-  }
-};
-
 const cachedOAuthProviderStates = (): Partial<Record<OAuthProviderId, OAuthProviderState>> => (
   oauthLoginSuccessCache.snapshot().reduce<Partial<Record<OAuthProviderId, OAuthProviderState>>>(
     (states, provider) => ({ ...states, [provider]: { status: 'success' } }),
@@ -117,17 +112,20 @@ const cachedOAuthProviderStates = (): Partial<Record<OAuthProviderId, OAuthProvi
 export function OAuthManagementPage() {
   const { t } = useI18n();
   const [activeSubpage, setActiveSubpage] = useState<OAuthSubpage>('login');
-  const [authFilesProvider, setAuthFilesProvider] = useState<string | undefined>();
   const openAuthFiles = useCallback((provider?: string) => {
-    setAuthFilesProvider(provider);
-    setActiveSubpage('authFiles');
+    window.dispatchEvent(
+      new CustomEvent('app:navigate', {
+        detail: provider ? { page: 'auth-files', provider } : 'auth-files',
+      }),
+    );
   }, []);
 
   return (
     <section className="page oauth-management-page">
       <Tabs className="oauth-subpage-tabs secondary-page-tabs" aria-label={t('oauth.tabs.label')} value={activeSubpage}
-        onChange={subpage => { setAuthFilesProvider(undefined); setActiveSubpage(subpage); }}
-        items={oauthSubpages.map(subpage => ({ value: subpage.id, id: `oauth-subpage-tab-${subpage.id}`, panelId: 'oauth-subpage-panel', label: t(subpage.labelKey) }))} />
+        onChange={setActiveSubpage}
+        items={oauthSubpages.map(subpage => ({ value: subpage.id, id: `oauth-subpage-tab-${subpage.id}`, panelId: 'oauth-subpage-panel',
+          label: t(subpage.labelKey) }))} />
 
       <div
         className="oauth-subpage-panel"
@@ -137,16 +135,13 @@ export function OAuthManagementPage() {
       >
         {activeSubpage === 'login' ? <OAuthLoginPage onOpenAuthFiles={openAuthFiles} /> : null}
         {activeSubpage === 'acp' ? <AcpAccessPage /> : null}
-        {activeSubpage === 'authFiles' ? (
-          <AuthFileManagementPage key={authFilesProvider ?? 'all'} initialProvider={authFilesProvider} />
-        ) : null}
       </div>
     </section>
   );
 }
 
 export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provider?: string) => void } = {}) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const privacy = usePrivacyMask();
   const [accounts, setAccounts] = useState<Map<string, OAuthAccountSummary[]> | null>(null);
   const [states, setStates] = useState<Partial<Record<OAuthProviderId, OAuthProviderState>>>(
@@ -154,8 +149,10 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
   );
   const feedback = useAppNotice();
   const { showNotice } = feedback;
+  const capabilities = useRuntimeCapabilities();
+  const canPickLocalBrowser = capabilities.canOpenLocalBrowser;
   const [browsers, setBrowsers] = useState<OAuthBrowserOption[]>([]);
-  const [browsersLoading, setBrowsersLoading] = useState(true);
+  const [browsersLoading, setBrowsersLoading] = useState(canPickLocalBrowser);
   const [selectedBrowser, setSelectedBrowser] = useState(loadOAuthBrowserPreference);
   const pollingTimers = useRef<Partial<Record<OAuthProviderId, number>>>({});
   const pollingRequests = useRef<Partial<Record<OAuthProviderId, boolean>>>({});
@@ -163,6 +160,10 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
   const credentialSnapshots = useRef<Partial<Record<OAuthProviderId, AuthFileSnapshot>>>({});
 
   useEffect(() => {
+    if (!canPickLocalBrowser) {
+      setBrowsersLoading(false);
+      return;
+    }
     let active = true;
     void listOAuthBrowsers()
       .then((available) => {
@@ -181,7 +182,7 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
         if (active) setBrowsersLoading(false);
       });
     return () => { active = false; };
-  }, []);
+  }, [canPickLocalBrowser]);
 
   const loadAccounts = useCallback(async () => {
     try {
@@ -201,12 +202,7 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
     return () => window.removeEventListener(PLUGIN_RESOURCES_REFRESH_EVENT, refresh);
   }, [loadAccounts]);
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(OAUTH_BROWSER_STORAGE_KEY, selectedBrowser);
-    } catch {
-    }
-  }, [selectedBrowser]);
+  useEffect(() => saveOAuthBrowserPreference(selectedBrowser), [selectedBrowser]);
 
   const updateProviderState = useCallback(
     (provider: OAuthProviderId, next: Partial<OAuthProviderState>) => {
@@ -359,7 +355,7 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
       await captureCredentialSnapshot(provider);
       const result = await startOAuthLogin({
         provider,
-        browser: selectedBrowser,
+        browser: canPickLocalBrowser ? selectedBrowser : NO_AUTO_OPEN_BROWSER_ID,
       });
       if (!result.state) {
         updateProviderState(provider, {
@@ -382,7 +378,9 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
       });
       startPolling(provider, result.state);
 
-      if (!result.opened) {
+      if (!canPickLocalBrowser && result.url) {
+        window.open(result.url, '_blank', 'noopener,noreferrer');
+      } else if (!result.opened) {
         showNotice(
           result.openError
             ? t('oauth.openFailedDetail', { error: result.openError })
@@ -511,23 +509,25 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
   return (
     <section className="page management-page oauth-login-page">
       <header className="management-header">
-        <label className="oauth-browser-picker">
-          <span>{t('oauth.browser.label')}</span>
-          <Select
-            value={selectedBrowser}
-            onChange={(event) => setSelectedBrowser(event.currentTarget.value)}
-            aria-label={t('oauth.browser.label')}
-            disabled={browsersLoading}
-          >
-            {browsersLoading ? <option value="">{t('oauth.browser.detecting')}</option> : null}
-            {browsers.map((browser) => (
-              <option value={browser.id} key={browser.id}>
-                {browser.id === 'default' ? t('oauth.browser.systemDefault') : browser.label}
-              </option>
-            ))}
-            <option value={NO_AUTO_OPEN_BROWSER_ID}>{t('oauth.browser.noAutoOpen')}</option>
-          </Select>
-        </label>
+        {canPickLocalBrowser ? (
+          <label className="oauth-browser-picker">
+            <span>{t('oauth.browser.label')}</span>
+            <Select
+              value={selectedBrowser}
+              onChange={(event) => setSelectedBrowser(event.currentTarget.value)}
+              aria-label={t('oauth.browser.label')}
+              disabled={browsersLoading}
+            >
+              {browsersLoading ? <option value="">{t('oauth.browser.detecting')}</option> : null}
+              {browsers.map((browser) => (
+                <option value={browser.id} key={browser.id}>
+                  {browser.id === 'default' ? t('oauth.browser.systemDefault') : browser.label}
+                </option>
+              ))}
+              <option value={NO_AUTO_OPEN_BROWSER_ID}>{t('oauth.browser.noAutoOpen')}</option>
+            </Select>
+          </label>
+        ) : null}
         <button type="button" className="secondary-button" onClick={notifyPluginResourcesChanged}>
           <RefreshCw size={16} aria-hidden="true" />{t('common.refresh')}
         </button>
@@ -547,6 +547,13 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
         ) : null}
       >
         <p>{t('oauth.intro.body')}</p>
+        {!canPickLocalBrowser ? (
+          <p>
+            {locale.startsWith('zh')
+              ? '当前处于无头 WebUI 模式：授权链接将在您本机浏览器的新标签页中打开；若登录完成后浏览器跳转到无法访问的 localhost 回调地址，请直接复制地址栏中的完整回调 URL 粘贴到下方回调输入框提交。'
+              : 'Headless WebUI mode: authorization links open in a new tab of your browser. If the final redirect points to an unreachable localhost callback, copy the full callback URL from your browser address bar and submit it below.'}
+          </p>
+        ) : null}
       </Notice>
       <div className="oauth-grid">
         {oauthProviders.map((provider) => {
@@ -564,7 +571,12 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
           return (
             <section className={`panel surface-panel oauth-card${state.polling ? ' is-waiting' : ''}`} key={provider.id}>
               <div className="provider-title-row">
-                <img src={provider.icon} alt="" className={provider.id === 'devin' ? 'provider-logo devin-logo' : 'provider-logo'} />
+                <img
+                  src={provider.icon}
+                  alt=""
+                  className={provider.id === 'devin' ? 'provider-logo devin-logo' : 'provider-logo'}
+                  data-monochrome={provider.id === 'kimi' || provider.id === 'xai' || provider.id === 'copilot' ? 'true' : undefined}
+                />
                 <div>
                   <h2>{provider.name}</h2>
                   {accounts === null ? null : hasAccounts ? (
@@ -614,7 +626,11 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
                 ) : state.status === 'error' ? (
                   <Notice tone="error" icon={<CircleAlert size={15} />}>{t('oauth.flow.error', { error: privacy.text(state.error || t('oauth.authFailed')) })}</Notice>
                 ) : null}
-                <p className="oauth-hint">{t(provider.id === 'devin' ? 'oauth.devinHint' : provider.id === 'meta' ? 'oauth.metaHint' : 'oauth.hint')}</p>
+                {provider.id === 'devin' || provider.id === 'copilot' || provider.id === 'meta' ? (
+                  <p className="oauth-hint">
+                    {t(provider.id === 'devin' ? 'oauth.devinHint' : provider.id === 'copilot' ? 'oauth.copilotHint' : 'oauth.metaHint')}
+                  </p>
+                ) : null}
                 {state.url ? (
                   <div className="oauth-auth-url-box surface-sunken">
                     <div className="oauth-auth-url-label">{t('oauth.authorizationLink')}</div>

@@ -1,5 +1,7 @@
 import { Notice } from '../components/Notice';
 import { EmptyState } from '../components/EmptyState';
+import { Button } from '../components/Button';
+import { SearchInput } from '../components/SearchInput';
 import { Switch } from '../components/Switch';
 import { onConfigFilesChanged } from '../services/events';
 import { restartCoreProcess } from '../services/coreLifecycle';
@@ -37,10 +39,12 @@ import {
 } from '../services/reverseProxy';
 import { CoolingToggle } from '../components/settings/CoolingToggle';
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { open } from '../services/platform';
+import { hasBackend, open, useRuntimeCapabilities } from '../services/platform';
+import { APP_NAVIGATION_REQUEST_EVENT, requestAppNavigation, type AppNavigationRequest } from '../navigation';
 import {
   AlertCircle,
   ArrowRight,
+  Bell,
   Search,
   ChevronRight,
   Bug,
@@ -70,6 +74,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCoreRuntime } from '../coreRuntime';
+import { useSignInNotificationsPreference } from '../components/useCredentialSignIn';
 import { useI18n } from '../i18n';
 import { MessageNotice, FloatingNotice, useAppNotice } from '../appNotice';
 import { webUiManagementUrl } from '../services/clientAccess';
@@ -198,6 +203,7 @@ export function ConfigPanelPage() {
   const [softwareValues, setSoftwareValues] = useState<SoftwarePreferenceValues>(DEFAULT_SOFTWARE_PREFERENCES);
   const [softwareSaving, setSoftwareSaving] = useState(false);
   const [softwareSavedStatusVisible, setSoftwareSavedStatusVisible] = useState(false);
+  const [signInNotifications, setSignInNotifications] = useSignInNotificationsPreference();
   const [tlsSettings, setTlsSettings] = useState<CoreTlsSettings | null>(null);
   const [tlsSettingsLoading, setTlsSettingsLoading] = useState(true);
   const [tlsEnabledDraft, setTlsEnabledDraft] = useState(false);
@@ -245,7 +251,18 @@ export function ConfigPanelPage() {
   const renderFeedback = (feedback: ReturnType<typeof useAppNotice>, visible = true) => (
     visible ? <FloatingNotice key={feedback.revision} notice={feedback.notice} onDismiss={feedback.clearNotice} /> : null
   );
-  const [activeSubpage, setActiveSubpage] = useState<ConfigSubpage>('general');
+  const [activeSubpage, setActiveSubpage] = useState<ConfigSubpage>(() => {
+    try {
+      const initial = window.sessionStorage.getItem('cpa-gui.config-initial-subpage');
+      if (initial) {
+        window.sessionStorage.removeItem('cpa-gui.config-initial-subpage');
+        if (settingsCategories.some((item) => item.id === initial)) return initial as ConfigSubpage;
+      }
+    } catch {
+      /* ignore storage failures */
+    }
+    return 'general';
+  });
   const [settingsSearch, setSettingsSearch] = useState('');
   const [dirtyTemplateGroups, setDirtyTemplateGroups] = useState<readonly string[]>([]);
   const [sensitiveWordsDirty, setSensitiveWordsDirty] = useState(false);
@@ -280,12 +297,10 @@ export function ConfigPanelPage() {
     const focusSearchFromKeyboard = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       const isSlash = event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey;
-      const isShortcutK = event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey) && !event.altKey;
-      if (!isSlash && !isShortcutK) return;
+      if (!isSlash) return;
       const target = event.target;
       const typingElsewhere = target instanceof HTMLElement
-        && target.closest('input, textarea, select, [contenteditable="true"]')
-        && !(isShortcutK && target === searchRef.current);
+        && target.closest('input, textarea, select, [contenteditable="true"]');
       if (typingElsewhere) return;
       event.preventDefault();
       searchRef.current?.focus();
@@ -970,11 +985,12 @@ export function ConfigPanelPage() {
     }
   };
 
+  const capabilities = useRuntimeCapabilities();
   const handleOpenCoreLogsDirectory = async () => {
     if (busyAction !== null) return;
     setBusyAction('open-logs');
     try {
-      if (external) {
+      if (external || !capabilities.canOpenFileManager) {
         const result = await managementApi.get<{ lines: string[] }>('/observability/logs', { limit: 200 });
         if (!Array.isArray(result?.lines) || !result.lines.every(line => typeof line === 'string')) throw new Error(t('remote.error.invalidResponse'));
         setServerLogs(result.lines);
@@ -1480,6 +1496,12 @@ export function ConfigPanelPage() {
   useEffect(() => {
     const destination = takeRequestedSettingField();
     if (destination) navigateToSetting(destination);
+    const onSubpageRequest = (event: Event) => {
+      const requested = (event as CustomEvent<ConfigSubpage>).detail;
+      if (requested) activateConfigSubpage(requested);
+    };
+    window.addEventListener('cpa:config-subpage', onSubpageRequest);
+    return () => window.removeEventListener('cpa:config-subpage', onSubpageRequest);
   }, []);
   const normalizedNetworkHost = hostDraft.trim().replace(/^\[|\]$/g, '').toLowerCase();
   const allowLanDraft = normalizedNetworkHost === '0.0.0.0' || normalizedNetworkHost === '::';
@@ -1498,7 +1520,7 @@ export function ConfigPanelPage() {
     { category: 'routing', target: 'config-native-routing', title: st('nativeRouting'), context: '', keywords: [t('config.network.sessionAffinity'), t('config.network.sessionTtl'), t('config.routing.title'), 'session affinity ttl routing strategy round-robin 会话 粘性 加权 轮询'].join(' ') },
     { category: 'routing', target: 'config-native-retry', title: st('nativeRetry'), context: '', keywords: [t('config.network.enableCooling'), t('config.network.disableCooling'), t('config.network.requestRetry'), t('config.network.maxRetryCredentials'), t('config.network.maxRetryInterval'), t('config.network.streamingBootstrapRetries'), 'retry retries cooldown 重试 冷却 流式 失败 fallback'].join(' ') },
     { category: 'diagnostics', target: 'config-native-logging', title: t('config.diagnostics.title'), context: '', keywords: [t('config.diagnostics.debug.title'), t('config.diagnostics.commercial.title'), t('config.diagnostics.fileLogging.title'), t('config.diagnostics.usage.title'), t('config.diagnostics.maxSize.title'), t('config.diagnostics.errorFiles.title'), t('config.diagnostics.redisRetention.title'), 'debug commercial-mode logging logs usage statistics redis retention 日志 调试 商业模式 用量 统计 留存 文件 容量'].join(' ') },
-    { category: 'software', target: 'config-native-software', title: t('config.software.title'), context: '', keywords: [t('config.software.autostart'), t('config.software.startCoreOnLaunch'), t('config.software.silentStart'), t('config.software.closeBehavior'), t('config.software.defaultTerminal'), 'startup autostart silent tray close terminal 软件 自启动 启动 静默 托盘 关闭 终端'].join(' ') },
+    { category: 'software', target: 'config-native-software', title: t('config.software.title'), context: '', keywords: [t('config.software.autostart'), t('config.software.startCoreOnLaunch'), t('config.software.silentStart'), t('config.software.signInNotifications'), t('config.software.closeBehavior'), t('config.software.defaultTerminal'), 'startup autostart silent tray close terminal notification sign-in 软件 自启动 启动 静默 托盘 关闭 终端 通知 登录'].join(' ') },
     { category: 'aliases', target: 'config-native-aliases', title: t('app.nav.thinkingAliases'), context: '', keywords: 'thinking reasoning speed aliases effort 思考 推理 速度 别名 模型' },
     { category: 'sensitiveWords', target: 'config-native-sensitive-words', title: t('config.sensitiveWords.title'), context: t('config.sensitiveWords.replacements'), keywords: 'sensitive words replacements filters antigravity devin 敏感词 内容 过滤 替换' },
   ];
@@ -1607,6 +1629,8 @@ export function ConfigPanelPage() {
     }
   };
 
+  const discardAllRef = useRef(discardAllDirty);
+  discardAllRef.current = discardAllDirty;
   const saveAllRef = useRef(saveAllDirty);
   saveAllRef.current = saveAllDirty;
   const hasDirtyRef = useRef(false);
@@ -1619,9 +1643,36 @@ export function ConfigPanelPage() {
         void saveAllRef.current();
       }
     };
+    const onNavigateRequest = (event: Event) => {
+      if (!hasDirtyRef.current) return;
+      const navEvent = event as AppNavigationRequest;
+      navEvent.preventDefault();
+      void askConfirmation({
+        title: t('ui.ux.unsavedLeaveTitle'),
+        message: t('ui.ux.unsavedLeaveDesc'),
+        confirmText: t('ui.ux.discardAndLeave'),
+        cancelText: t('ui.ux.stayOnPage'),
+        variant: 'danger',
+      }).then((confirmed) => {
+        if (!confirmed) return;
+        discardAllRef.current();
+        navEvent.detail();
+      });
+    };
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!hasDirtyRef.current) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+    window.addEventListener(APP_NAVIGATION_REQUEST_EVENT, onNavigateRequest);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener(APP_NAVIGATION_REQUEST_EVENT, onNavigateRequest);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [askConfirmation, t]);
 
   return (
     <section className="page config-page" aria-label={st('title')}>
@@ -1636,7 +1687,26 @@ export function ConfigPanelPage() {
                 label: title,
               };
             })} />
-          <div className="config-settings-search search-control" data-size="default"><Search size={18} aria-hidden="true" /><input ref={searchRef} type="search" aria-label={st('search')} placeholder={st('searchHint')} value={settingsSearch} onChange={event => setSettingsSearch(event.currentTarget.value)} onKeyDown={event => { if (event.key === 'Escape') setSettingsSearch(''); }} />{searching ? <button type="button" className="icon-button quiet tiny-button" aria-label={st('clearSearch')} onClick={() => { setSettingsSearch(''); searchRef.current?.focus(); }}><X size={16} /></button> : <kbd className="config-settings-search-key" aria-hidden="true">/</kbd>}</div>
+          <SearchInput
+            ref={searchRef}
+            containerClassName="config-settings-search"
+            aria-label={st('search')}
+            placeholder={st('searchHint')}
+            clearLabel={st('clearSearch')}
+            value={settingsSearch}
+            onChange={setSettingsSearch}
+            trailing={!searching ? <kbd className="config-settings-search-key" aria-hidden="true">/</kbd> : null}
+          />
+          {hasBackend() ? (
+            <Button
+              variant="secondary"
+              size="compact"
+              onClick={() => requestAppNavigation(() => window.dispatchEvent(new CustomEvent('app:navigate', { detail: 'config-management' })))}
+            >
+              <span>{t('ui.ux.openFullConfigPanel')}</span>
+              <ArrowRight size={14} aria-hidden="true" />
+            </Button>
+          ) : null}
         </div>
         <div className="config-settings-content" id="config-subpage-panel" role="tabpanel" aria-labelledby={`config-subpage-tab-${activeSubpage}`}>
           {searching ? <section className="config-search-results" aria-label={st('results')}><div className="config-search-heading"><h2>{st('results')}</h2><span role="status">{searchResults.length}</span></div>{searchResults.length ? <div className="surface-card config-search-result-list">{searchResults.map(entry => <button type="button" key={`${entry.target}-${entry.field ?? ''}`} onClick={() => navigateToSetting(entry)}><span className="config-search-result-copy"><strong>{entry.title}</strong><small>{templateText(settingsCategories.find(item => item.id === entry.category)!.title, locale)}{entry.context ? ` / ${entry.context}` : ''}</small></span><ChevronRight size={17} aria-hidden="true" /></button>)}</div> : <EmptyState variant="box" className="config-search-empty">{st('noResults')}</EmptyState>}</section> : null}
@@ -1755,7 +1825,22 @@ export function ConfigPanelPage() {
                 );
               })
             ) : (
-              <EmptyState className="config-empty-list" icon={<KeyRound size={26} />} title={t('config.keys.empty')} />
+              <EmptyState
+                className="config-empty-list"
+                icon={<KeyRound size={26} />}
+                title={t('config.keys.empty')}
+                action={(
+                  <button
+                    type="button"
+                    className="primary-button compact-button"
+                    disabled={keysDisabled}
+                    onClick={openAddDialog}
+                  >
+                    <Plus size={15} aria-hidden="true" />
+                    <span>{t('config.keys.add')}</span>
+                  </button>
+                )}
+              />
             )}
           </div>
           {!addDialogOpen && deleteIndex === null ? renderFeedback(keyFeedback, !searching && activeSubpage === 'general') : null}
@@ -2760,12 +2845,12 @@ export function ConfigPanelPage() {
               <button
                 type="button"
                 className="secondary-button compact-button"
-                disabled={diagnosticsControlsDisabled || (external && !settings?.loggingToFile)}
-                title={external && !settings?.loggingToFile ? st('enableFileLogs') : undefined}
+                disabled={diagnosticsControlsDisabled || ((external || !capabilities.canOpenFileManager) && !settings?.loggingToFile)}
+                title={(external || !capabilities.canOpenFileManager) && !settings?.loggingToFile ? st('enableFileLogs') : undefined}
                 onClick={() => void handleOpenCoreLogsDirectory()}
               >
                 <FolderOpen size={15} aria-hidden="true" />
-                {external ? st('readLogs') : t('config.diagnostics.openLogs')}
+                {external || !capabilities.canOpenFileManager ? st('readLogs') : t('config.diagnostics.openLogs')}
               </button>
             </div>
           </div>
@@ -2965,6 +3050,7 @@ export function ConfigPanelPage() {
             {softwareSettingsLoading && softwareSettings === null ? renderNativeSkeleton() : (<>
             <div className="config-software-content">
               <div className="config-software-settings-list">
+                {capabilities.supportsAutostart ? (
                 <div className={`config-software-setting-row${softwareControlsDisabled ? ' is-disabled' : ''}`}>
                   <label className="config-software-setting-copy" htmlFor="config-software-autostart">
                     <span className="config-software-setting-icon" aria-hidden="true">
@@ -2984,6 +3070,7 @@ export function ConfigPanelPage() {
                     onChange={(event) => updateSoftwarePreference({ autostartEnabled: event.currentTarget.checked })}
                   />
                 </div>
+                ) : null}
                 <div className={`config-software-setting-row${external || softwareControlsDisabled ? ' is-disabled' : ''}`}>
                   <label className="config-software-setting-copy" htmlFor="config-software-start-core">
                     <span className="config-software-setting-icon" aria-hidden="true">
@@ -3003,6 +3090,7 @@ export function ConfigPanelPage() {
                     onChange={(event) => updateSoftwarePreference({ startCoreOnLaunch: event.currentTarget.checked })}
                   />
                 </div>
+                {capabilities.supportsTray ? (
                 <div className={`config-software-setting-row${softwareControlsDisabled ? ' is-disabled' : ''}`}>
                   <label className="config-software-setting-copy" htmlFor="config-software-silent-start">
                     <span className="config-software-setting-icon" aria-hidden="true">
@@ -3022,6 +3110,29 @@ export function ConfigPanelPage() {
                     onChange={(event) => updateSoftwarePreference({ silentStartEnabled: event.currentTarget.checked })}
                   />
                 </div>
+                ) : null}
+                {capabilities.supportsTray ? (
+                <div className="config-software-setting-row">
+                  <label className="config-software-setting-copy" htmlFor="config-software-sign-in-notifications">
+                    <span className="config-software-setting-icon" aria-hidden="true">
+                      <Bell size={17} />
+                    </span>
+                    <div>
+                      <strong>{t('config.software.signInNotifications')}</strong>
+                      <small>{t('config.software.signInNotificationsDescription')}</small>
+                    </div>
+                  </label>
+                  {/* Applies immediately: a local preference, not part of the saved software settings. */}
+                  <Switch
+                    id="config-software-sign-in-notifications"
+                    title={t('config.software.signInNotifications')}
+                    aria-label={t('config.software.signInNotifications')}
+                    checked={signInNotifications}
+                    onChange={(event) => setSignInNotifications(event.currentTarget.checked)}
+                  />
+                </div>
+                ) : null}
+                {capabilities.canLaunchDesktopApps ? (
                 <div className={`config-software-setting-row config-software-close-row${softwareControlsDisabled ? ' is-disabled' : ''}`}>
                   <label className="config-software-setting-copy" htmlFor="config-software-default-terminal">
                     <span className="config-software-setting-icon" aria-hidden="true">
@@ -3049,6 +3160,8 @@ export function ConfigPanelPage() {
                     </Select>
                   </div>
                 </div>
+                ) : null}
+                {capabilities.supportsTray ? (
                 <div className={`config-software-setting-row config-software-close-row${softwareControlsDisabled ? ' is-disabled' : ''}`}>
                   <label className="config-software-setting-copy" htmlFor="config-software-close-behavior">
                     <span className="config-software-setting-icon" aria-hidden="true">
@@ -3074,6 +3187,7 @@ export function ConfigPanelPage() {
                     </Select>
                   </div>
                 </div>
+                ) : null}
               </div>
             </div>
             {renderFeedback(softwareFeedback, !searching && activeSubpage === 'software')}</>)}
@@ -3090,6 +3204,8 @@ export function ConfigPanelPage() {
               <strong>
                 {locale === 'en'
                   ? `${dirtyDescriptors.length} unsaved ${dirtyDescriptors.length === 1 ? 'section' : 'sections'}`
+                  : locale === 'pt-BR'
+                    ? `${dirtyDescriptors.length} ${dirtyDescriptors.length === 1 ? 'seção não salva' : 'seções não salvas'}`
                   : locale === 'ja'
                     ? `${dirtyDescriptors.length} 件の未保存変更`
                     : `${dirtyDescriptors.length} 项分组有未保存修改`}
@@ -3115,7 +3231,7 @@ export function ConfigPanelPage() {
                 onClick={discardAllDirty}
               >
                 {dirtyDescriptors.length > 1
-                  ? (locale === 'en' ? 'Discard all' : locale === 'ja' ? 'すべて破棄' : '全部放弃')
+                  ? (locale === 'en' ? 'Discard all' : locale === 'pt-BR' ? 'Descartar tudo' : locale === 'ja' ? 'すべて破棄' : '全部放弃')
                   : t('agents.catalog.discard')}
               </button>
               <button
@@ -3129,7 +3245,7 @@ export function ConfigPanelPage() {
                   {anySaveBusy
                     ? t('common.saving')
                     : dirtyDescriptors.length > 1
-                      ? (locale === 'en' ? 'Save all changes' : locale === 'ja' ? 'すべて保存' : '一键全部保存')
+                      ? (locale === 'en' ? 'Save all changes' : locale === 'pt-BR' ? 'Salvar tudo' : locale === 'ja' ? 'すべて保存' : '一键全部保存')
                       : t('common.save')}
                 </span>
                 <kbd className="config-save-shortcut" aria-hidden="true">Ctrl+S</kbd>
@@ -3145,6 +3261,7 @@ export function ConfigPanelPage() {
       {addDialogOpen ? (
         <Dialog
           as="form"
+          className="config-dialog config-api-key-dialog"
           labelledBy="add-api-key-title"
           onSubmit={(event) => void submitApiKey(event)}
           onClose={closeAddDialog}
