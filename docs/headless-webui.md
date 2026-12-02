@@ -20,24 +20,27 @@ cd EasyCLIProxyAPI-web-v*-Linux-amd64
 .\EasyCLIProxyAPI-web.exe
 ```
 
-默认监听 `http://127.0.0.1:9317`。首次启动且未指定密码时，终端会自动生成并打印一次 24 位随机访问密码，同时将其 PBKDF2-HMAC-SHA256 哈希写入数据目录下的 `webui.toml`（权限 `0600`）。
+默认监听 `http://127.0.0.1:9317`。首次启动且未指定 `--password` / `ECPA_WEB_PASSWORD` 时，系统会自动生成强随机的 **ECPA WebUI 登录密码**（`ecpa-...`）并在终端打印一次，以 PBKDF2-HMAC-SHA256 哈希保存至数据目录 `config.toml` 的 `[webui]` 段（Unix 权限 `0600`）。
 
-> 建议通过 SSH 端口转发（`ssh -L 9317:127.0.0.1:9317 user@server`）或前置 HTTPS 反向代理访问。
+`ecpa-web` 采用**独立 WebUI 登录密码鉴权**，与 CPA 内核管理密钥（`management.secret-key`）完全分离：修改、清空或哈希 CPA 管理密钥不会影响 WebUI 登录。会话 Cookie（`HttpOnly; SameSite=Strict`，默认 12 小时，勾选“保持登录”为 30 天）由 `[webui].session_secret` 与版本号签名——修改或重置 WebUI 密码后，其他设备的既有会话会立刻失效。
+
+> 建议通过 SSH 端口转发（`ssh -L 9317:127.0.0.1:9317 user@server`）或前置 HTTPS 反向代理访问。登录后可在 ECPA WebUI 的「快捷配置 → 服务与访问 → 服务与连接」中修改监听 IP / 端口（保存到 `config.toml` 的 `[webui]` 段，重启 `ecpa-web` 后生效）以及修改 WebUI 登录密码。
 
 ---
 
 ## 2. 启动参数与环境变量
 
-配置优先级：`命令行参数 > 环境变量 > <data-dir>/webui.toml > 默认值`。
+配置优先级：`命令行参数 > 环境变量 > <data-dir>/config.toml [webui] > 默认值`。
 
 | 命令行参数 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `--host <ADDR>` | `ECPA_WEB_HOST` | `127.0.0.1` | 监听地址（如需公网/局域网访问可设为 `0.0.0.0`） |
 | `--port <PORT>` | `ECPA_WEB_PORT` | `9317` | WebUI 监听端口 |
-| `--data-dir <PATH>` | `ECPA_DATA_DIR` | 二进制同级目录 | 配置、CPA 内核、凭据、SQLite 统计与 `webui.toml` 存储目录 |
-| `--password <PASS>` | `ECPA_WEB_PASSWORD` | 自动生成 | 初始化或重置 WebUI 登录密码（写入哈希到 `webui.toml`） |
+| `--data-dir <PATH>` | `ECPA_DATA_DIR` | 二进制同级目录 | 配置（`config.toml`）、CPA 内核、凭据与 SQLite 统计存储目录 |
+| `--password <PASS>` | `ECPA_WEB_PASSWORD` | 自动生成 | 设置或重置独立的 ECPA WebUI 登录密码（哈希保存至 `config.toml [webui]`） |
 | `--no-auth` | `ECPA_WEB_NO_AUTH=1` | `false` | 仅允许在回环地址（`127.0.0.1` / `::1`）关闭鉴权；非回环地址强制拒绝启动 |
-| `--trust-proxy` | `ECPA_WEB_TRUST_PROXY=1` | `false` | 信任反代传入的 `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-For` |
+| `--trusted-proxy-cidrs <CIDRS>` | `ECPA_WEB_TRUSTED_PROXY_CIDRS` | 空 | 逗号分隔的可信反代 IP/CIDR（如 `127.0.0.1/32,::1/128,172.16.0.0/12`），仅对匹配来源信任 `X-Forwarded-*` |
+| `--trust-proxy` | `ECPA_WEB_TRUST_PROXY=1` | `false` | 信任回环与内网私网段（RFC1918 / ULA）反代传入的 `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-For` |
 | `--tls-cert <PATH>` | `ECPA_WEB_TLS_CERT` | 空 | 内置 HTTPS PEM 证书链（需与 `--tls-key` 同时提供） |
 | `--tls-key <PATH>` | `ECPA_WEB_TLS_KEY` | 空 | 内置 HTTPS PEM 私钥 |
 | `--static-dir <PATH>` | `ECPA_WEB_STATIC_DIR` | 内嵌 `dist/` | 覆盖内嵌前端资源目录（用于调试或自定义前端构建） |
@@ -52,9 +55,9 @@ sudo mkdir -p /opt/ecpa /var/lib/ecpa
 sudo cp -r EasyCLIProxyAPI-web-v*-Linux-amd64/* /opt/ecpa/
 sudo chown -R ecpa:ecpa /opt/ecpa /var/lib/ecpa
 
-# 可选：写入自定义密码或反代参数
+# 可选：写入自定义 WebUI 登录密码或反代参数
 sudo install -m 600 /dev/null /etc/ecpa-web.env
-# echo 'ECPA_WEB_PASSWORD=your-strong-password' | sudo tee /etc/ecpa-web.env
+# echo 'ECPA_WEB_PASSWORD=your-strong-webui-password' | sudo tee /etc/ecpa-web.env
 
 sudo cp deploy/ecpa-web.service /etc/systemd/system/ecpa-web.service
 sudo systemctl daemon-reload
@@ -73,7 +76,7 @@ docker compose logs -f ecpa-web
 ```
 
 - 数据持久化目录：`/data`（映射 `./data:/data`）
-- 首次启动如未设置 `ECPA_WEB_PASSWORD`，请从 `docker compose logs ecpa-web` 查看初始密码。
+- 首次启动如未设置 `ECPA_WEB_PASSWORD`，请从 `docker compose logs ecpa-web` 查看自动生成的初始 WebUI 登录密码。
 
 ---
 
@@ -112,7 +115,7 @@ server {
 }
 ```
 
-启动 `ecpa-web` 时请附带 `--trust-proxy`（或 `ECPA_WEB_TRUST_PROXY=true`），使登录 Cookie 自动附带 `Secure` 标记并准确识别客户端来源。
+启动 `ecpa-web` 时请附带 `--trusted-proxy-cidrs 127.0.0.1/32,::1/128`（或 `--trust-proxy` / `ECPA_WEB_TRUSTED_PROXY_CIDRS`），使登录 Cookie 自动附带 `Secure` 标记并按最右侧非代理来源准确限流。
 
 ### Caddy
 

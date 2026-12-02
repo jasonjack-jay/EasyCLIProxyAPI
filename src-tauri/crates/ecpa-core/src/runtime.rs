@@ -16,6 +16,18 @@ use tokio::sync::broadcast;
 pub type RpcResult = Result<serde_json::Value, serde_json::Value>;
 pub type RpcFuture = Pin<Box<dyn Future<Output = RpcResult> + Send>>;
 
+/// Lifecycle callbacks registered by optional feature crates (such as the ACP
+/// bridge) so `ecpa-core` can coordinate startup, local/remote switches, and
+/// shutdown without depending on those crates.
+pub trait LocalBridgeHooks: Send + Sync + 'static {
+    fn prepare_for_local(&self, _app: &AppHandle) {}
+    fn restore(&self, _app: AppHandle) {}
+    fn suspend_for_remote(&self, _app: &AppHandle) {}
+    fn shutdown(&self, _app: &AppHandle) {}
+}
+
+pub struct RegisteredLocalBridgeHooks(pub Arc<dyn LocalBridgeHooks>);
+
 /// Describes host-level capabilities so the shared frontend can adapt between
 /// desktop Tauri mode and headless Linux WebUI mode.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -48,7 +60,7 @@ impl RuntimeCapabilities {
             supports_tray: true,
             supports_autostart: true,
             supports_window_material: cfg!(any(target_os = "windows", target_os = "macos")),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: crate::app_version().to_string(),
             data_dir,
         }
     }
@@ -59,13 +71,13 @@ impl RuntimeCapabilities {
             can_open_local_browser: false,
             can_open_file_manager: false,
             can_launch_desktop_apps: false,
-            can_self_update: false,
+            can_self_update: true,
             supports_native_plugin_webview: false,
             supports_native_dialog: false,
             supports_tray: false,
             supports_autostart: false,
             supports_window_material: false,
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: crate::app_version().to_string(),
             data_dir,
         }
     }

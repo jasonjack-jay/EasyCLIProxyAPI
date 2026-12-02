@@ -400,6 +400,18 @@ pub(crate) fn delete_core_api_key(
 }
 
 #[ecpa_macros::ecpa_command]
+pub(crate) fn get_core_management_secret_key(
+    gui_config_state: crate::runtime::State<'_, GuiConfigState>,
+) -> Result<Option<String>, String> {
+    let config = gui_config_state.snapshot()?;
+    let key = config.management_secret_key.trim();
+    if key.is_empty() || is_hashed_management_secret_key(key) {
+        return Ok(None);
+    }
+    Ok(Some(key.to_string()))
+}
+
+#[ecpa_macros::ecpa_command]
 pub(crate) fn set_core_management_secret_key(
     gui_config_state: crate::runtime::State<'_, GuiConfigState>,
     secret_key: String,

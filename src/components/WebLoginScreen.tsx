@@ -10,6 +10,7 @@ import './WebLoginScreen.css';
 export function WebLoginScreen({ version }: { version?: string }) {
   const { t } = useI18n();
   const [password, setPassword] = useState('');
+  const [remember, setRemember] = useState(false);
   const [visible, setVisible] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -23,7 +24,7 @@ export function WebLoginScreen({ version }: { version?: string }) {
     setSubmitting(true);
     setError('');
     try {
-      await webAuth.login(password);
+      await webAuth.login(password, remember);
       setPassword('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -60,7 +61,10 @@ export function WebLoginScreen({ version }: { version?: string }) {
                 disabled={submitting}
                 placeholder={t('ui.webLogin.passwordPlaceholder')}
                 value={password}
-                onChange={(event) => setPassword(event.target.value)}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setError('');
+                }}
               />
               <button
                 type="button"
@@ -71,6 +75,16 @@ export function WebLoginScreen({ version }: { version?: string }) {
                 {visible ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
               </button>
             </span>
+          </label>
+
+          <label className="web-login-remember">
+            <input
+              type="checkbox"
+              checked={remember}
+              disabled={submitting}
+              onChange={(event) => setRemember(event.currentTarget.checked)}
+            />
+            <span>{t('ui.webLogin.rememberMe')}</span>
           </label>
 
           <button
@@ -110,6 +124,8 @@ export function WebAccountControls({
     return null;
   }
 
+  const changeLabel = t('ui.webLogin.changePassword');
+
   const closeDialog = () => {
     setPasswordDialogOpen(false);
     setCurrentPassword('');
@@ -123,7 +139,7 @@ export function WebAccountControls({
     event.preventDefault();
     setError('');
     setSuccess('');
-    if (newPassword.length < 8) {
+    if (newPassword.trim().length < 8) {
       setError(t('ui.webLogin.tooShort'));
       return;
     }
@@ -150,13 +166,13 @@ export function WebAccountControls({
       <button
         type="button"
         className="sidebar-link"
-        aria-label={t('ui.webLogin.changePassword')}
-        title={isRailMode ? undefined : t('ui.webLogin.changePassword')}
+        aria-label={changeLabel}
+        title={isRailMode ? undefined : changeLabel}
         onClick={() => setPasswordDialogOpen(true)}
-        {...(railTooltipHandlers ? railTooltipHandlers('footer-web-password', t('ui.webLogin.changePassword')) : {})}
+        {...(railTooltipHandlers ? railTooltipHandlers('footer-web-password', changeLabel) : {})}
       >
         <KeyRound size={14} strokeWidth={1.75} aria-hidden="true" />
-        <span>{t('ui.webLogin.changePassword')}</span>
+        <span>{changeLabel}</span>
       </button>
       <button
         type="button"
@@ -172,14 +188,12 @@ export function WebAccountControls({
 
       {passwordDialogOpen ? (
         <Dialog
-          className="web-password-dialog"
-          labelledBy="web-password-dialog-title"
+          className="config-dialog web-password-dialog"
+          size="sm"
+          title={changeLabel}
           onClose={closeDialog}
           closeDisabled={saving}
         >
-          <h2 id="web-password-dialog-title" className="web-login-title">
-            {t('ui.webLogin.changePassword')}
-          </h2>
           {error ? <Notice tone="error">{error}</Notice> : null}
           {success ? <Notice tone="success">{success}</Notice> : null}
           <form className="web-login-form" onSubmit={(e) => void handleSavePassword(e)}>
@@ -219,13 +233,17 @@ export function WebAccountControls({
             <div className="web-password-dialog-actions">
               <button
                 type="button"
-                className="secondary-button"
+                className="secondary-button compact-button"
                 disabled={saving}
                 onClick={closeDialog}
               >
                 {t('ui.webLogin.cancel')}
               </button>
-              <button type="submit" className="primary-button" disabled={saving}>
+              <button
+                type="submit"
+                className="primary-button compact-button"
+                disabled={saving || !currentPassword || !newPassword || !confirmPassword}
+              >
                 {t(saving ? 'ui.webLogin.saving' : 'ui.webLogin.save')}
               </button>
             </div>

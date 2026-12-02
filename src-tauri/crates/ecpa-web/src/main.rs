@@ -4,12 +4,14 @@ mod proxy;
 mod server;
 mod upload;
 
-use auth::AuthManager;
+use auth::{AuthManager, AuthMode, WebServerRuntimeInfo};
 use config::{parse_cli_args, resolve_config, usage_text};
+use ecpa_app::{
+    bootstrap_core_states, shutdown_core_services, start_local_background_services,
+    try_run_helper_subcommand,
+};
 use ecpa_core::{
-    acquire_app_instance_guard, bootstrap_core_states, set_data_dir_override,
-    shutdown_core_services, start_local_background_services, try_run_helper_subcommand,
-    AppHandle as CoreAppHandle,
+    acquire_app_instance_guard, set_data_dir_override, AppHandle as CoreAppHandle,
 };
 use server::{build_router, serve, AppState, WebHostPlatform};
 use std::{
@@ -19,6 +21,15 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 fn main() {
+    ecpa_core::init_build_info(ecpa_core::AppBuildInfo {
+        app_version: env!("CARGO_PKG_VERSION"),
+        release_family: option_env!("ECPA_RELEASE_FAMILY"),
+        stable_series_version: option_env!("ECPA_STABLE_SERIES_VERSION"),
+        preview_series_version: option_env!("ECPA_PREVIEW_SERIES_VERSION"),
+        gitcode_gui_repository: option_env!("GITCODE_GUI_REPOSITORY"),
+        gitcode_core_repository: option_env!("GITCODE_CORE_REPOSITORY"),
+    });
+
     if let Some(code) = try_run_helper_subcommand() {
         std::process::exit(code);
     }
@@ -59,14 +70,6 @@ fn main() {
         }
     };
 
-    let auth_bootstrap = match AuthManager::initialize(&web_config) {
-        Ok(bootstrap) => bootstrap,
-        Err(error) => {
-            eprintln!("Failed to initialize WebUI authentication: {error}");
-            std::process::exit(1);
-        }
-    };
-
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -98,8 +101,24 @@ fn main() {
     };
 
     let remote_launch = bootstrap.remote_launch;
+    let auth_bootstrap = match AuthManager::initialize(&web_config) {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => {
+            eprintln!("Failed to initialize WebUI authentication: {error}");
+            shutdown_core_services(&core_app, remote_launch);
+            std::process::exit(1);
+        }
+    };
+
     if remote_launch {
         ecpa_core::usage::start_usage_collector(core_app.clone());
+        if let Some(ack_path) = bootstrap.portable_update_ack.as_ref() {
+            if let Err(error) =
+                ecpa_core::acknowledge_update_runtime_with_probe(ack_path, false, || Ok((0, 0)))
+            {
+                eprintln!("Application update runtime acceptance failed: {error}");
+            }
+        }
     } else {
         start_local_background_services(
             &core_app,
@@ -111,10 +130,13 @@ fn main() {
     let app_state = AppState {
         core_app: core_app.clone(),
         auth: Arc::new(auth_bootstrap.auth),
+        runtime: WebServerRuntimeInfo::from(&web_config),
         data_dir: web_config.data_dir.clone(),
         static_dir: web_config.static_dir.clone(),
         active_sse_clients,
+        shutdown: shutdown.clone(),
     };
+    let auth_mode = app_state.auth.mode();
     let router = build_router(app_state);
 
     println!("============================================================");
@@ -124,17 +146,25 @@ fn main() {
     );
     println!("  Listening : {}", web_config.display_url());
     println!("  Data dir  : {}", web_config.data_dir.display());
-    if web_config.no_auth {
-        println!("  Auth      : DISABLED (--no-auth, loopback only)");
-    } else if let Some(generated) = auth_bootstrap.generated_password.as_deref() {
-        println!("  Auth      : Password initialized (saved hashed to webui.toml)");
-        println!("  Password  : {generated}");
-        println!("  Note      : Save this password now; it will not be shown again.");
-    } else {
-        println!("  Auth      : Enabled (cookie session)");
+    match auth_mode {
+        AuthMode::None => {
+            println!("  Auth      : DISABLED (--no-auth, loopback only)");
+        }
+        AuthMode::PasswordHash => {
+            if let Some(generated) = auth_bootstrap.generated_password.as_deref() {
+                println!("  Auth      : Standalone WebUI password (generated & saved)");
+                println!("  Password  : {generated}");
+                println!("  Note      : Use this password to sign in (independent of CPA management key). You can change it in Quick Configuration or reset via --password / ECPA_WEB_PASSWORD.");
+            } else {
+                println!("  Auth      : Standalone WebUI password (config.toml [webui], cookie session)");
+            }
+        }
     }
     if web_config.trust_proxy {
-        println!("  Proxy     : Trusting X-Forwarded-Proto/Host/For");
+        println!(
+            "  Proxy     : Trusting forwarded headers from {} CIDR(s)",
+            web_config.trusted_proxy_cidrs.len()
+        );
     }
     println!("============================================================");
 

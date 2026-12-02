@@ -87,6 +87,70 @@ impl GuiConfigFile {
     }
 }
 
+const DEFAULT_API_KEY_PREFIX: &str = "sk-";
+const DEFAULT_API_KEY_RANDOM_LEN: usize = 48;
+const DEFAULT_API_KEY_CHARSET: &[u8] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const DEFAULT_MANAGEMENT_SECRET_PREFIX: &str = "webui-";
+const DEFAULT_MANAGEMENT_SECRET_RANDOM_BYTES: usize = 24;
+
+pub fn is_legacy_default_secret(value: &str) -> bool {
+    value.trim() == LEGACY_DEFAULT_MANAGEMENT_SECRET_KEY
+}
+
+pub fn generate_default_api_key() -> Result<String, String> {
+    let mut chars = String::with_capacity(DEFAULT_API_KEY_PREFIX.len() + DEFAULT_API_KEY_RANDOM_LEN);
+    chars.push_str(DEFAULT_API_KEY_PREFIX);
+    let max_unbiased = (256usize / DEFAULT_API_KEY_CHARSET.len()) * DEFAULT_API_KEY_CHARSET.len();
+    let mut remaining = DEFAULT_API_KEY_RANDOM_LEN;
+    while remaining > 0 {
+        let mut buf = [0u8; 64];
+        getrandom::fill(&mut buf)
+            .map_err(|error| format!("Failed to generate secure API key: {error}"))?;
+        for byte in buf {
+            let value = usize::from(byte);
+            if value >= max_unbiased {
+                continue;
+            }
+            chars.push(DEFAULT_API_KEY_CHARSET[value % DEFAULT_API_KEY_CHARSET.len()] as char);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    Ok(chars)
+}
+
+pub fn generate_management_secret_key() -> Result<String, String> {
+    let mut bytes = [0u8; DEFAULT_MANAGEMENT_SECRET_RANDOM_BYTES];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| format!("Failed to generate secure management key: {error}"))?;
+    let mut out = String::with_capacity(
+        DEFAULT_MANAGEMENT_SECRET_PREFIX.len() + DEFAULT_MANAGEMENT_SECRET_RANDOM_BYTES * 2,
+    );
+    out.push_str(DEFAULT_MANAGEMENT_SECRET_PREFIX);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+pub(crate) fn mask_management_secret_key(secret_key: &str) -> Option<String> {
+    let value = secret_key.trim();
+    if value.is_empty() || is_hashed_management_secret_key(value) {
+        return None;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() < 4 {
+        return Some("••••••••".to_string());
+    }
+    let prefix: String = chars[..2].iter().collect();
+    let suffix: String = chars[chars.len() - 2..].iter().collect();
+    Some(format!("{prefix}••••••{suffix}"))
+}
+
 pub(crate) fn validate_management_secret_key(secret_key: &str) -> Result<(), String> {
     if secret_key.chars().count() > 512 {
         return Err("Management key cannot exceed 512 characters".to_string());
@@ -97,7 +161,7 @@ pub(crate) fn validate_management_secret_key(secret_key: &str) -> Result<(), Str
     Ok(())
 }
 
-pub(crate) fn validate_strong_management_secret_key(secret_key: &str) -> Result<(), String> {
+pub fn validate_strong_management_secret_key(secret_key: &str) -> Result<(), String> {
     validate_management_secret_key(secret_key)?;
     if secret_key.trim().is_empty() {
         return Err("WebUI key cannot be empty".to_string());
@@ -111,31 +175,33 @@ pub(crate) fn validate_strong_management_secret_key(secret_key: &str) -> Result<
 // A hashed kernel value cannot supply a request credential. If the GUI saved
 // an empty key while the kernel still has an enabled key, recover both sides
 // to the same usable credential. A disabled kernel stays disabled.
+// When no usable plaintext key exists on either side, generate a fresh strong
+// random key rather than falling back to the legacy `123456` literal.
 pub(crate) fn recover_management_secret(
     imported: &str,
     saved: Option<&str>,
     kernel_key: Option<&str>,
-) -> String {
+) -> Result<(String, bool), String> {
     if validate_strong_management_secret_key(imported).is_ok() {
-        return imported.trim().to_string();
+        return Ok((imported.trim().to_string(), false));
     }
     if let Some(saved) = saved {
         if validate_strong_management_secret_key(saved).is_ok() {
-            return saved.trim().to_string();
+            return Ok((saved.trim().to_string(), false));
         }
         if saved.is_empty() {
             if let Some(kernel_key) = kernel_key {
                 if validate_strong_management_secret_key(kernel_key).is_ok() {
-                    return kernel_key.trim().to_string();
+                    return Ok((kernel_key.trim().to_string(), false));
                 }
                 if is_hashed_management_secret_key(kernel_key) {
-                    return LEGACY_DEFAULT_MANAGEMENT_SECRET_KEY.to_string();
+                    return Ok((generate_management_secret_key()?, true));
                 }
             }
-            return String::new();
+            return Ok((String::new(), false));
         }
     }
-    LEGACY_DEFAULT_MANAGEMENT_SECRET_KEY.to_string()
+    Ok((generate_management_secret_key()?, true))
 }
 
 pub(crate) fn normalize_management_secret_key(secret_key: String) -> Result<String, String> {
@@ -817,6 +883,14 @@ pub(crate) fn apply_gui_managed_settings(
 }
 
 pub(crate) fn write_bytes_directly(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_bytes_directly_inner(path, content, true)
+}
+
+fn write_bytes_directly_inner(
+    path: &Path,
+    content: &[u8],
+    record_software_write: bool,
+) -> Result<(), String> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(directory)
         .map_err(|error| format!("Failed to create configuration directory {}: {error}", path_to_string(directory)))?;
@@ -834,11 +908,13 @@ pub(crate) fn write_bytes_directly(path: &Path, content: &[u8]) -> Result<(), St
     })();
 
     write_result.map_err(|error| format!("Failed to write configuration directly {}: {error}", path_to_string(path)))?;
-    remember_software_write(path, content);
+    if record_software_write {
+        remember_software_write(path, content);
+    }
     Ok(())
 }
 
-pub(crate) fn write_bytes_atomically(path: &Path, content: &[u8]) -> Result<(), String> {
+pub fn write_bytes_atomically(path: &Path, content: &[u8]) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -880,7 +956,7 @@ pub(crate) fn normalized_config_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-pub(crate) fn remember_software_write(path: &Path, content: &[u8]) {
+pub fn remember_software_write(path: &Path, content: &[u8]) {
     if let Ok(mut hashes) = CONFIG_WRITE_HASHES.lock() {
         hashes.insert(normalized_config_path(path), sha256_bytes(content));
     }
@@ -920,7 +996,7 @@ pub(crate) fn write_core_config_if_changed(path: &Path, content: &str) -> Result
 }
 
 #[cfg(not(windows))]
-pub(crate) fn replace_file_atomically(
+pub fn replace_file_atomically(
     temporary_path: &Path,
     destination_path: &Path,
 ) -> io::Result<()> {
@@ -980,7 +1056,7 @@ pub(crate) fn is_wsl_path(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn replace_file_atomically(
+pub fn replace_file_atomically(
     temporary_path: &Path,
     destination_path: &Path,
 ) -> io::Result<()> {
@@ -1437,48 +1513,176 @@ pub(crate) fn file_modified_time(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
-pub(crate) fn load_or_create_gui_config() -> Result<GuiConfigFile, String> {
-    let config_path = gui_config_path()?;
-    let legacy_config_path = legacy_gui_config_path()?;
+pub(crate) fn strip_utf8_bom(content: &str) -> &str {
+    content.strip_prefix('\u{feff}').unwrap_or(content)
+}
+
+pub(crate) fn patch_core_yaml_from_gui_config(
+    content: &str,
+    config: &GuiConfigFile,
+) -> Result<String, String> {
+    let updated = apply_gui_managed_settings(content, config)?;
+    let updated = patch_core_yaml_document(&updated, |document| {
+        crate::reverse_proxy::prepare_core_start(document, config.reverse_proxy.as_ref())
+    })?
+    .unwrap_or(updated);
+    Ok(updated)
+}
+
+pub(crate) fn sync_gui_config_to_core_config_at(
+    core_config_path: &Path,
+    config: &GuiConfigFile,
+) -> Result<Option<((String, u16), (String, u16))>, String> {
+    let _guard = lock_core_config_file()?;
+    if !core_config_path.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(core_config_path).map_err(|error| {
+        format!(
+            "Failed to read kernel configuration {}: {error}",
+            path_to_string(core_config_path)
+        )
+    })?;
+    let before_doc = serde_norway::from_str::<serde_norway::Value>(&content)
+        .map_err(|error| format!("Failed to parse kernel configuration: {error}"))?;
+    let before_settings = core_config_settings_from_value(&before_doc)?;
+    let updated = patch_core_yaml_from_gui_config(&content, config)?;
+    let after_doc = serde_norway::from_str::<serde_norway::Value>(&updated)
+        .map_err(|error| format!("Failed to parse updated kernel configuration: {error}"))?;
+    let after_settings = core_config_settings_from_value(&after_doc)?;
+    write_core_config_if_changed(core_config_path, &updated)?;
+    Ok(Some((
+        (before_settings.host, before_settings.port),
+        (after_settings.host, after_settings.port),
+    )))
+}
+
+pub(crate) fn sync_newer_gui_config_to_core_at(
+    base_dir: &Path,
+    core_config_path: &Path,
+    gui_config_state: &GuiConfigState,
+) -> Result<(), String> {
+    if !core_config_path.is_file() {
+        return Ok(());
+    }
+    let gui_path = base_dir.join(GUI_CONFIG_FILE);
+    let gui_is_newer = file_modified_time(&gui_path)
+        .zip(file_modified_time(core_config_path))
+        .is_some_and(|(gui, core)| gui > core);
+    if !gui_is_newer {
+        return Ok(());
+    }
+    let Ok(raw_content) = fs::read_to_string(&gui_path) else {
+        return Ok(());
+    };
+    let content = strip_utf8_bom(&raw_content);
+    let (Ok(mut config), Ok(presence)) = (
+        toml::from_str::<GuiConfigFile>(content),
+        toml::from_str::<GuiConfigPresence>(content),
+    ) else {
+        return Ok(());
+    };
+    let previous = gui_config_state.snapshot()?;
+    let reconciled = reconcile_gui_host_and_allow_lan(
+        &mut config,
+        presence.host.is_some(),
+        presence.allow_lan.is_some(),
+        Some(&previous.host),
+    );
+    if !config.proxy_override && config.proxy_url == previous.proxy_url {
+        config.proxy_url = previous.proxy_url.clone();
+    } else {
+        config.proxy_url = network_proxy::resolve(&config);
+    }
+    if validate_gui_config(&config).is_err() {
+        return Ok(());
+    }
+    sync_gui_config_to_core_config_at(core_config_path, &config)?;
+    gui_config_state.replace_external(config.clone())?;
+    if reconciled {
+        let _ = write_gui_config_to_path_inner(&config, &gui_path, false);
+    }
+    Ok(())
+}
+
+pub(crate) fn load_or_create_gui_config_with_bootstrap(
+) -> Result<(GuiConfigFile, Option<String>), String> {
+    let base_dir = core_base_dir()?;
+    let install_dir = core_install_dir()?;
+    load_or_create_gui_config_with_bootstrap_at(&base_dir, &install_dir)
+}
+
+#[cfg(test)]
+pub(crate) fn load_or_create_gui_config_at(
+    base_dir: &Path,
+    install_dir: &Path,
+) -> Result<GuiConfigFile, String> {
+    load_or_create_gui_config_with_bootstrap_at(base_dir, install_dir).map(|(config, _)| config)
+}
+
+pub(crate) fn load_or_create_gui_config_with_bootstrap_at(
+    base_dir: &Path,
+    install_dir: &Path,
+) -> Result<(GuiConfigFile, Option<String>), String> {
+    let config_path = base_dir.join(GUI_CONFIG_FILE);
+    let legacy_config_path = base_dir.join(LEGACY_GUI_CONFIG_FILE);
+    let persistent_auth_dir = base_dir.join(OAUTH_DIR_NAME);
     let gui_config_exists = config_path.is_file();
     let legacy_config_exists = legacy_config_path.is_file();
     let had_existing_gui_config = gui_config_exists || legacy_config_exists;
 
-    let (mut config, presence, mut changed, gui_parse_failed) = if gui_config_exists {
-        let content = fs::read_to_string(&config_path)
-            .map_err(|err| format!("Failed to read GUI configuration {}: {err}", path_to_string(&config_path)))?;
-        match (
-            toml::from_str::<GuiConfigFile>(&content),
-            toml::from_str::<GuiConfigPresence>(&content),
-        ) {
-            (Ok(config), Ok(presence)) => (config, presence, false, false),
-            _ => (
-                GuiConfigFile::default(),
+    let (mut config, presence, mut changed, gui_parse_failed, mut generated_fresh_management_secret) =
+        if gui_config_exists {
+            let raw_content = fs::read_to_string(&config_path).map_err(|err| {
+                format!(
+                    "Failed to read GUI configuration {}: {err}",
+                    path_to_string(&config_path)
+                )
+            })?;
+            let content = strip_utf8_bom(&raw_content);
+            let had_bom = content.len() != raw_content.len();
+            match (
+                toml::from_str::<GuiConfigFile>(content),
+                toml::from_str::<GuiConfigPresence>(content),
+            ) {
+                (Ok(mut config), Ok(presence)) => {
+                    if presence.management_secret_key.is_none() {
+                        config.management_secret_key.clear();
+                    }
+                    (config, presence, had_bom, false, false)
+                }
+                _ => (
+                    GuiConfigFile::fresh_with_random_secrets()?,
+                    GuiConfigPresence::default(),
+                    true,
+                    true,
+                    true,
+                ),
+            }
+        } else if legacy_config_exists {
+            let content = fs::read_to_string(&legacy_config_path).map_err(|err| {
+                format!(
+                    "Failed to read old GUI configuration {}: {err}",
+                    path_to_string(&legacy_config_path)
+                )
+            })?;
+            let mut config = serde_yaml::from_str::<GuiConfigFile>(&content)
+                .map_err(|err| format!("Failed to parse old GUI configuration: {err}"))?;
+            let presence = serde_yaml::from_str::<GuiConfigPresence>(&content)
+                .map_err(|err| format!("Failed to parse old GUI configuration field: {err}"))?;
+            if presence.management_secret_key.is_none() {
+                config.management_secret_key.clear();
+            }
+            (config, presence, true, false, false)
+        } else {
+            (
+                GuiConfigFile::fresh_with_random_secrets()?,
                 GuiConfigPresence::default(),
                 true,
+                false,
                 true,
-            ),
-        }
-    } else if legacy_config_exists {
-        let content = fs::read_to_string(&legacy_config_path).map_err(|err| {
-            format!(
-                "Failed to read old GUI configuration {}: {err}",
-                path_to_string(&legacy_config_path)
             )
-        })?;
-        let config = serde_yaml::from_str::<GuiConfigFile>(&content)
-            .map_err(|err| format!("Failed to parse old GUI configuration: {err}"))?;
-        let presence = serde_yaml::from_str::<GuiConfigPresence>(&content)
-            .map_err(|err| format!("Failed to parse old GUI configuration field: {err}"))?;
-        (config, presence, true, false)
-    } else {
-        (
-            GuiConfigFile::default(),
-            GuiConfigPresence::default(),
-            true,
-            false,
-        )
-    };
+        };
 
     let saved_management_secret = presence.management_secret_key.as_deref();
 
@@ -1498,18 +1702,20 @@ pub(crate) fn load_or_create_gui_config() -> Result<GuiConfigFile, String> {
         }
     }
 
-    let core_config_path = core_install_dir()?.join(CORE_CONFIG_FILE);
+    let core_config_path = install_dir.join(CORE_CONFIG_FILE);
     let core_is_newer = file_modified_time(&core_config_path)
         .zip(file_modified_time(&config_path))
         .is_some_and(|(core, gui)| core > gui);
+    let existing_core_settings = read_core_config_settings_at(&core_config_path).ok();
     if core_is_newer && !gui_parse_failed {
-        if let Ok(core_settings) = read_installed_core_config_settings() {
-            apply_core_settings_to_gui_config(&mut config, &core_settings);
-            apply_external_core_proxy_override(&mut config, &core_settings)?;
+        if let Some(core_settings) = existing_core_settings.as_ref() {
+            apply_core_settings_to_gui_config(&mut config, core_settings);
+            apply_external_core_proxy_override(&mut config, core_settings)?;
             changed = true;
         }
     }
 
+    let mut imported_core_api_keys = false;
     let missing_core_settings = presence.host.is_none()
         || presence.port.is_none()
         || presence.auth_dir.is_none()
@@ -1535,10 +1741,12 @@ pub(crate) fn load_or_create_gui_config() -> Result<GuiConfigFile, String> {
         || presence.transient_error_cooldown_seconds.is_none()
         || presence.streaming_bootstrap_retries.is_none();
     if missing_core_settings && !gui_parse_failed {
-        if let Ok(core_settings) = read_installed_core_config_settings() {
+        if let Some(core_settings) = existing_core_settings.as_ref() {
             if presence.host.is_none() {
                 config.host = core_settings.host.clone();
-                config.allow_lan = !is_loopback_host(&config.host);
+                if presence.allow_lan.is_none() {
+                    config.allow_lan = !is_loopback_host(&config.host);
+                }
             }
             if presence.port.is_none() {
                 config.port = core_settings.port;
@@ -1554,6 +1762,7 @@ pub(crate) fn load_or_create_gui_config() -> Result<GuiConfigFile, String> {
                     &core_settings.api_keys,
                     None,
                 );
+                imported_core_api_keys = true;
             }
             if presence.plugins_enabled.is_none() {
                 config.plugins_enabled = core_settings.plugins_enabled;
@@ -1584,24 +1793,26 @@ pub(crate) fn load_or_create_gui_config() -> Result<GuiConfigFile, String> {
                 config.request_log = core_settings.request_log;
             }
             if presence.management_secret_key.is_none() {
-                config.management_secret_key = core_settings
-                    .management_secret_key
-                    .as_deref()
-                    .unwrap_or(&config.management_secret_key)
-                    .to_string();
+                if let Some(core_key) = core_settings.management_secret_key.as_deref() {
+                    if validate_strong_management_secret_key(core_key).is_ok() {
+                        generated_fresh_management_secret = false;
+                    }
+                    config.management_secret_key = core_key.to_string();
+                }
             }
             if presence.routing_strategy.is_none() {
-                config.routing_strategy = core_settings.routing_strategy;
+                config.routing_strategy = core_settings.routing_strategy.clone();
             }
             if presence.proxy_url.is_none() {
-                config.proxy_url = core_settings.proxy_url;
+                config.proxy_url = core_settings.proxy_url.clone();
                 config.proxy_override = !config.proxy_url.trim().is_empty();
             }
             if presence.routing_session_affinity.is_none() {
                 config.routing_session_affinity = core_settings.routing_session_affinity;
             }
             if presence.routing_session_affinity_ttl.is_none() {
-                config.routing_session_affinity_ttl = core_settings.routing_session_affinity_ttl;
+                config.routing_session_affinity_ttl =
+                    core_settings.routing_session_affinity_ttl.clone();
             }
             if presence.disable_cooling.is_none() {
                 config.disable_cooling = core_settings.disable_cooling;
@@ -1616,7 +1827,8 @@ pub(crate) fn load_or_create_gui_config() -> Result<GuiConfigFile, String> {
                 config.max_retry_interval = core_settings.max_retry_interval;
             }
             if presence.transient_error_cooldown_seconds.is_none() {
-                config.transient_error_cooldown_seconds = core_settings.transient_error_cooldown_seconds;
+                config.transient_error_cooldown_seconds =
+                    core_settings.transient_error_cooldown_seconds;
             }
             if presence.streaming_bootstrap_retries.is_none() {
                 config.streaming_bootstrap_retries = core_settings.streaming_bootstrap_retries;
@@ -1624,13 +1836,34 @@ pub(crate) fn load_or_create_gui_config() -> Result<GuiConfigFile, String> {
         }
         changed = true;
     }
+    if had_existing_gui_config
+        && !gui_parse_failed
+        && presence.api_keys.is_none()
+        && !imported_core_api_keys
+    {
+        config.api_keys = vec![random_default_api_key_entry()?];
+        changed = true;
+    }
+    if !core_is_newer && !gui_parse_failed {
+        changed |= reconcile_gui_host_and_allow_lan(
+            &mut config,
+            presence.host.is_some(),
+            presence.allow_lan.is_some(),
+            existing_core_settings.as_ref().map(|s| s.host.as_str()),
+        );
+    }
     if presence.management_secret_key.is_none()
         && (had_existing_gui_config || core_config_path.is_file())
     {
-        config.management_secret_key = read_installed_core_config_settings()
-            .ok()
-            .and_then(|settings| settings.management_secret_key)
-            .unwrap_or_else(|| config.management_secret_key.clone());
+        if let Some(core_key) = existing_core_settings
+            .as_ref()
+            .and_then(|settings| settings.management_secret_key.clone())
+        {
+            if validate_strong_management_secret_key(&core_key).is_ok() {
+                generated_fresh_management_secret = false;
+            }
+            config.management_secret_key = core_key;
+        }
         changed = true;
     }
     if presence.host.is_none() || presence.auth_dir.is_none() {
@@ -1673,44 +1906,64 @@ pub(crate) fn load_or_create_gui_config() -> Result<GuiConfigFile, String> {
     );
     config.prefer_gitcode_downloads = config.download_source == VersionDownloadSource::Gitcode;
     let installed_management_secret = if saved_management_secret == Some("") {
-        read_installed_core_config_settings()
-            .ok()
-            .and_then(|settings| settings.management_secret_key)
+        existing_core_settings
+            .as_ref()
+            .and_then(|settings| settings.management_secret_key.clone())
     } else {
         None
     };
-    let recovered_secret = if config.management_secret_key_unmanaged
+    let (recovered_secret, generated_on_recovery) = if config.management_secret_key_unmanaged
         && saved_management_secret == Some("")
-        && installed_management_secret.as_deref().is_some_and(is_hashed_management_secret_key)
+        && installed_management_secret
+            .as_deref()
+            .is_some_and(is_hashed_management_secret_key)
     {
-        String::new()
+        (String::new(), false)
     } else {
         recover_management_secret(
             &config.management_secret_key,
             saved_management_secret,
             installed_management_secret.as_deref(),
-        )
+        )?
     };
     let management_secret_rotated = recovered_secret != config.management_secret_key;
     config.management_secret_key = recovered_secret;
     changed |= management_secret_rotated;
-    changed |= sanitize_gui_config(&mut config)?;
+    changed |= sanitize_gui_config_at(&mut config, install_dir, &persistent_auth_dir)?;
     validate_gui_config(&config)?;
     if changed {
-        write_gui_config(&config)?;
+        write_gui_config_to_path(&config, &config_path)?;
+    }
+    if had_existing_gui_config && !gui_parse_failed && !core_is_newer && core_config_path.is_file()
+    {
+        if let Err(error) = sync_gui_config_to_core_config_at(&core_config_path, &config) {
+            eprintln!("Failed to sync GUI configuration into kernel configuration: {error}");
+        }
     }
     if management_secret_rotated {
-        if let Err(error) = patch_core_management_secret_key(&config.management_secret_key) {
+        if let Err(error) =
+            patch_core_management_secret_key_at(&core_config_path, &config.management_secret_key)
+        {
             eprintln!("Failed to update legacy CPA WebUI key; will retry the next time the kernel starts: {error}");
         }
     }
     if !config.auth_dir.trim().is_empty() {
-        let install_dir = core_install_dir()?;
-        let auth_dir = auth_dir_path_for_core(&config.auth_dir, &install_dir)?;
-        fs::create_dir_all(&auth_dir)
-            .map_err(|error| format!("Failed to create credentials directory {}: {error}", path_to_string(&auth_dir)))?;
+        let auth_dir = auth_dir_path_for_core(&config.auth_dir, install_dir)?;
+        fs::create_dir_all(&auth_dir).map_err(|error| {
+            format!(
+                "Failed to create credentials directory {}: {error}",
+                path_to_string(&auth_dir)
+            )
+        })?;
     }
-    Ok(config)
+    let generated_management_secret = if (generated_fresh_management_secret || generated_on_recovery)
+        && !config.management_secret_key.is_empty()
+    {
+        Some(config.management_secret_key.clone())
+    } else {
+        None
+    };
+    Ok((config, generated_management_secret))
 }
 
 pub(crate) fn apply_core_settings_to_gui_config(
@@ -1778,11 +2031,18 @@ pub(crate) fn default_api_key_entry() -> GuiApiKeyEntry {
     }
 }
 
+pub(crate) fn random_default_api_key_entry() -> Result<GuiApiKeyEntry, String> {
+    Ok(GuiApiKeyEntry {
+        key: generate_default_api_key()?,
+        remark: DEFAULT_API_KEY_INITIAL_REMARK.to_string(),
+    })
+}
+
 pub(crate) fn gui_api_key_values(entries: &[GuiApiKeyEntry]) -> Vec<String> {
     entries.iter().map(|entry| entry.key.clone()).collect()
 }
 
-pub(crate) fn effective_agent_api_key(config: &GuiConfigFile) -> &str {
+pub fn effective_agent_api_key(config: &GuiConfigFile) -> &str {
     config
         .api_keys
         .iter()
@@ -1791,7 +2051,7 @@ pub(crate) fn effective_agent_api_key(config: &GuiConfigFile) -> &str {
         .unwrap_or(DEFAULT_API_KEY)
 }
 
-pub(crate) fn resolve_agent_api_key<'a>(
+pub fn resolve_agent_api_key<'a>(
     config: &'a GuiConfigFile,
     requested_key: Option<&'a str>,
 ) -> &'a str {
@@ -1860,6 +2120,57 @@ pub fn is_loopback_host(host: &str) -> bool {
             .trim_end_matches(']')
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
+}
+
+pub(crate) fn is_valid_listen_host(host: &str) -> bool {
+    let host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or_else(|| host.trim());
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok()
+}
+
+pub(crate) fn reconcile_gui_host_and_allow_lan(
+    config: &mut GuiConfigFile,
+    host_present: bool,
+    allow_lan_present: bool,
+    previous_host: Option<&str>,
+) -> bool {
+    let mut changed = false;
+    let trimmed = config.host.trim();
+    if config.host != trimmed {
+        config.host = trimmed.to_string();
+        changed = true;
+    }
+    if !host_present {
+        if allow_lan_present && config.allow_lan && is_loopback_host(&config.host) {
+            config.host = "0.0.0.0".to_string();
+            changed = true;
+        } else if allow_lan_present && !config.allow_lan && !is_loopback_host(&config.host) {
+            config.host = "127.0.0.1".to_string();
+            changed = true;
+        }
+    } else if allow_lan_present && config.allow_lan != !is_loopback_host(&config.host) {
+        let baseline = previous_host.map(str::trim).unwrap_or("127.0.0.1");
+        if config.host == baseline {
+            config.host = if config.allow_lan {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            }
+            .to_string();
+            changed = true;
+        }
+    }
+    let allow_lan = !is_loopback_host(&config.host);
+    if config.allow_lan != allow_lan {
+        config.allow_lan = allow_lan;
+        changed = true;
+    }
+    changed
 }
 
 pub(crate) fn sanitize_gui_config(config: &mut GuiConfigFile) -> Result<bool, String> {
@@ -2013,13 +2324,296 @@ pub(crate) fn sanitize_gui_config_at(
     Ok(changed)
 }
 
+static GUI_CONFIG_FILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Persistent `[webui]` table stored inside `<data_dir>/config.toml` for the
+/// standalone headless WebUI server (`ecpa-web`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct WebUiFileConfig {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    #[serde(alias = "trust_proxy")]
+    pub trust_proxy: Option<bool>,
+    #[serde(alias = "trusted_proxy_cidrs")]
+    pub trusted_proxy_cidrs: Option<String>,
+    #[serde(alias = "tls_cert")]
+    pub tls_cert: Option<String>,
+    #[serde(alias = "tls_key")]
+    pub tls_key: Option<String>,
+    #[serde(alias = "static_dir")]
+    pub static_dir: Option<String>,
+    #[serde(alias = "password_hash")]
+    pub password_hash: Option<String>,
+    #[serde(alias = "session_secret")]
+    pub session_secret: Option<String>,
+    #[serde(alias = "session_version")]
+    pub session_version: Option<u64>,
+    #[serde(alias = "session_ttl_hours")]
+    pub session_ttl_hours: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+struct ConfigTomlWebUiEnvelope {
+    #[serde(default)]
+    webui: Option<WebUiFileConfig>,
+}
+
+pub fn read_webui_config_from_path(config_path: &Path) -> Result<WebUiFileConfig, String> {
+    match fs::read_to_string(config_path) {
+        Ok(raw_content) => {
+            let content = strip_utf8_bom(&raw_content);
+            if content.trim().is_empty() {
+                return Ok(WebUiFileConfig::default());
+            }
+            let envelope = toml::from_str::<ConfigTomlWebUiEnvelope>(content)
+                .map_err(|error| format!("Failed to parse {}: {error}", config_path.display()))?;
+            Ok(envelope.webui.unwrap_or_default())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WebUiFileConfig::default()),
+        Err(error) => Err(format!(
+            "Failed to read {}: {error}",
+            config_path.display()
+        )),
+    }
+}
+
+pub fn write_webui_config_to_path(
+    config_path: &Path,
+    webui: &WebUiFileConfig,
+) -> Result<(), String> {
+    use toml_edit::{value, Document, Item, Table};
+
+    let _guard = GUI_CONFIG_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let existing = match fs::read_to_string(config_path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "Failed to read {}: {error}",
+                config_path.display()
+            ));
+        }
+    };
+    let mut document = match existing
+        .as_deref()
+        .map(strip_utf8_bom)
+        .filter(|content| !content.trim().is_empty())
+    {
+        Some(content) => content
+            .parse::<Document>()
+            .map_err(|error| format!("Failed to parse {}: {error}", config_path.display()))?,
+        None => Document::new(),
+    };
+
+    let root = document.as_table_mut();
+    let mut table = match root.get("webui") {
+        Some(Item::Table(existing_table)) => existing_table.clone(),
+        _ => Table::new(),
+    };
+
+    fn set_opt_str(table: &mut Table, key: &str, legacy_alias: Option<&str>, val: Option<&str>) {
+        if let Some(alias) = legacy_alias {
+            table.remove(alias);
+        }
+        if let Some(val) = val {
+            table.insert(key, value(val));
+        } else {
+            table.remove(key);
+        }
+    }
+
+    fn set_opt_bool(table: &mut Table, key: &str, legacy_alias: Option<&str>, val: Option<bool>) {
+        if let Some(alias) = legacy_alias {
+            table.remove(alias);
+        }
+        if let Some(val) = val {
+            table.insert(key, value(val));
+        } else {
+            table.remove(key);
+        }
+    }
+
+    fn set_opt_i64(
+        table: &mut Table,
+        key: &str,
+        legacy_alias: Option<&str>,
+        val: Option<i64>,
+    ) {
+        if let Some(alias) = legacy_alias {
+            table.remove(alias);
+        }
+        if let Some(val) = val {
+            table.insert(key, value(val));
+        } else {
+            table.remove(key);
+        }
+    }
+
+    set_opt_str(&mut table, "host", None, webui.host.as_deref());
+    set_opt_i64(&mut table, "port", None, webui.port.map(i64::from));
+    set_opt_bool(&mut table, "trust-proxy", Some("trust_proxy"), webui.trust_proxy);
+    set_opt_str(
+        &mut table,
+        "trusted-proxy-cidrs",
+        Some("trusted_proxy_cidrs"),
+        webui.trusted_proxy_cidrs.as_deref(),
+    );
+    set_opt_str(
+        &mut table,
+        "tls-cert",
+        Some("tls_cert"),
+        webui.tls_cert.as_deref(),
+    );
+    set_opt_str(
+        &mut table,
+        "tls-key",
+        Some("tls_key"),
+        webui.tls_key.as_deref(),
+    );
+    set_opt_str(
+        &mut table,
+        "static-dir",
+        Some("static_dir"),
+        webui.static_dir.as_deref(),
+    );
+    set_opt_str(
+        &mut table,
+        "password-hash",
+        Some("password_hash"),
+        webui.password_hash.as_deref(),
+    );
+    set_opt_str(
+        &mut table,
+        "session-secret",
+        Some("session_secret"),
+        webui.session_secret.as_deref(),
+    );
+    let session_version = webui
+        .session_version
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| "WebUI session-version exceeds maximum TOML integer".to_string())
+        })
+        .transpose()?;
+    set_opt_i64(
+        &mut table,
+        "session-version",
+        Some("session_version"),
+        session_version,
+    );
+    let session_ttl_hours = webui
+        .session_ttl_hours
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| "WebUI session-ttl-hours exceeds maximum TOML integer".to_string())
+        })
+        .transpose()?;
+    set_opt_i64(
+        &mut table,
+        "session-ttl-hours",
+        Some("session_ttl_hours"),
+        session_ttl_hours,
+    );
+
+    if table.is_empty() {
+        root.remove("webui");
+    } else {
+        root.insert("webui", Item::Table(table));
+    }
+
+    let content = document.to_string();
+    toml::from_str::<ConfigTomlWebUiEnvelope>(&content)
+        .map_err(|error| format!("Failed to validate [webui] configuration: {error}"))?;
+    if existing.as_deref() != Some(content.as_str()) {
+        write_bytes_directly_inner(config_path, content.as_bytes(), true)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 pub(crate) fn write_gui_config(config: &GuiConfigFile) -> Result<(), String> {
     write_gui_config_to_path(config, &gui_config_path()?)
+}
+
+pub(crate) fn patch_gui_config_fields_on_disk<F>(
+    config: &GuiConfigFile,
+    patch: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut toml_edit::Table),
+{
+    patch_gui_config_fields_at(config, &gui_config_path()?, patch)
+}
+
+pub(crate) fn patch_gui_config_fields_at<F>(
+    config: &GuiConfigFile,
+    config_path: &Path,
+    patch: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut toml_edit::Table),
+{
+    use toml_edit::Document;
+
+    let _guard = GUI_CONFIG_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(existing) = fs::read_to_string(config_path).ok() else {
+        return write_gui_config_to_path_unlocked(config, config_path, true);
+    };
+    let trimmed = strip_utf8_bom(&existing);
+    if trimmed.trim().is_empty() {
+        return write_gui_config_to_path_unlocked(config, config_path, true);
+    }
+    let Ok(mut document) = trimmed.parse::<Document>() else {
+        // Keep an unreadable hand-edited file intact instead of overwriting it
+        // with stale in-memory settings during shutdown or window moves.
+        return Ok(());
+    };
+    let had_external_network_diff = toml::from_str::<GuiConfigFile>(trimmed)
+        .ok()
+        .is_some_and(|disk| {
+            disk.host.trim() != config.host.trim()
+                || disk.allow_lan != config.allow_lan
+                || disk.port != config.port
+        });
+    patch(document.as_table_mut());
+    let content = document.to_string();
+    if existing == content {
+        return Ok(());
+    }
+    write_bytes_directly_inner(config_path, content.as_bytes(), !had_external_network_diff)
 }
 
 pub(crate) fn write_gui_config_to_path(
     config: &GuiConfigFile,
     config_path: &Path,
+) -> Result<(), String> {
+    write_gui_config_to_path_inner(config, config_path, true)
+}
+
+fn write_gui_config_to_path_inner(
+    config: &GuiConfigFile,
+    config_path: &Path,
+    record_software_write: bool,
+) -> Result<(), String> {
+    let _guard = GUI_CONFIG_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    write_gui_config_to_path_unlocked(config, config_path, record_software_write)
+}
+
+fn write_gui_config_to_path_unlocked(
+    config: &GuiConfigFile,
+    config_path: &Path,
+    record_software_write: bool,
 ) -> Result<(), String> {
     use toml_edit::{value, Array, Document, InlineTable, Item, Value};
 
@@ -2027,6 +2621,7 @@ pub(crate) fn write_gui_config_to_path(
     let existing = fs::read_to_string(config_path).ok();
     let mut document = existing
         .as_deref()
+        .map(strip_utf8_bom)
         .filter(|content| !content.trim().is_empty())
         .and_then(|content| content.parse::<Document>().ok())
         .unwrap_or_default();
@@ -2213,14 +2808,20 @@ pub(crate) fn write_gui_config_to_path(
     if existing.as_deref() == Some(content.as_str()) {
         return Ok(());
     }
-    write_bytes_directly(config_path, content.as_bytes())
+    write_bytes_directly_inner(config_path, content.as_bytes(), record_software_write)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_gui_config(config: &GuiConfigFile) -> Result<(), String> {
     if config.port == 0 {
         return Err("GUI configuration port must be between 1 and 65535".to_string());
     }
-    if config.host.chars().any(char::is_control) {
+    if config.host.chars().any(char::is_control) || !is_valid_listen_host(&config.host) {
         return Err("Invalid GUI configuration host".to_string());
     }
     if config.auth_dir.trim().is_empty() || config.auth_dir.chars().any(char::is_control) {

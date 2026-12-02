@@ -7,6 +7,7 @@ import {
   getRuntimeCapabilities,
   getWebAuthSnapshot,
   hasBackend,
+  hasWebServerNetworkSettings,
   initializeRuntimeTransport,
   invoke,
   isDesktopApp,
@@ -14,6 +15,8 @@ import {
   listen,
   loadRuntimeCapabilities,
   pickBrowserFile,
+  registerMockWebAuth,
+  registerMockWebServerNetwork,
   registerServerPathPicker,
   requestServerPathPicker,
   subscribeRuntimeCapabilities,
@@ -22,6 +25,7 @@ import {
   useRuntimeCapabilities,
   useWebAuthStatus,
   webAuth,
+  webServer,
   type RuntimeCapabilities,
   type RuntimeMode,
   type ServerFileFilter,
@@ -29,7 +33,10 @@ import {
   type ServerPathListing,
   type ServerPathPickerOptions,
   type StagedUploadResult,
+  type WebAuthMode,
   type WebAuthStatus,
+  type WebUiNetworkSettings,
+  type WebUiSettingSource,
 } from './rpc';
 
 export const isTauri = (): boolean => isDesktopApp();
@@ -46,6 +53,7 @@ export {
   getRuntimeCapabilities,
   getWebAuthSnapshot,
   hasBackend,
+  hasWebServerNetworkSettings,
   initializeRuntimeTransport,
   invoke,
   isDesktopApp,
@@ -53,6 +61,8 @@ export {
   listen,
   loadRuntimeCapabilities,
   pickBrowserFile,
+  registerMockWebAuth,
+  registerMockWebServerNetwork,
   registerServerPathPicker,
   subscribeRuntimeCapabilities,
   subscribeWebAuth,
@@ -60,6 +70,7 @@ export {
   useRuntimeCapabilities,
   useWebAuthStatus,
   webAuth,
+  webServer,
 };
 export type {
   RuntimeCapabilities,
@@ -69,7 +80,10 @@ export type {
   ServerPathListing,
   ServerPathPickerOptions,
   StagedUploadResult,
+  WebAuthMode,
   WebAuthStatus,
+  WebUiNetworkSettings,
+  WebUiSettingSource,
 };
 
 type FileFilter = { name: string; extensions: string[] };

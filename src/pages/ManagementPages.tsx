@@ -43,6 +43,7 @@ import {
 import { managementApi, responseList } from '../services/managementApi';
 import { createOAuthLoginSuccessCache } from '../services/oauthLoginState';
 import { validateDevinCallback } from '../services/devinOAuth';
+import { PageHeader } from '../components/PageHeader';
 import { Tabs } from '../components/Tabs';
 import { PluginOAuthProviders } from './PluginOAuthProviders';
 import { notifyPluginResourcesChanged, PLUGIN_RESOURCES_REFRESH_EVENT } from '../services/pluginResources';
@@ -112,52 +113,11 @@ const cachedOAuthProviderStates = (): Partial<Record<OAuthProviderId, OAuthProvi
 export function OAuthManagementPage() {
   const { t } = useI18n();
   const [activeSubpage, setActiveSubpage] = useState<OAuthSubpage>('login');
-  const openAuthFiles = useCallback((provider?: string) => {
-    window.dispatchEvent(
-      new CustomEvent('app:navigate', {
-        detail: provider ? { page: 'auth-files', provider } : 'auth-files',
-      }),
-    );
-  }, []);
-
-  return (
-    <section className="page oauth-management-page">
-      <Tabs className="oauth-subpage-tabs secondary-page-tabs" aria-label={t('oauth.tabs.label')} value={activeSubpage}
-        onChange={setActiveSubpage}
-        items={oauthSubpages.map(subpage => ({ value: subpage.id, id: `oauth-subpage-tab-${subpage.id}`, panelId: 'oauth-subpage-panel',
-          label: t(subpage.labelKey) }))} />
-
-      <div
-        className="oauth-subpage-panel"
-        id="oauth-subpage-panel"
-        role="tabpanel"
-        aria-labelledby={`oauth-subpage-tab-${activeSubpage}`}
-      >
-        {activeSubpage === 'login' ? <OAuthLoginPage onOpenAuthFiles={openAuthFiles} /> : null}
-        {activeSubpage === 'acp' ? <AcpAccessPage /> : null}
-      </div>
-    </section>
-  );
-}
-
-export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provider?: string) => void } = {}) {
-  const { t, locale } = useI18n();
-  const privacy = usePrivacyMask();
-  const [accounts, setAccounts] = useState<Map<string, OAuthAccountSummary[]> | null>(null);
-  const [states, setStates] = useState<Partial<Record<OAuthProviderId, OAuthProviderState>>>(
-    cachedOAuthProviderStates,
-  );
-  const feedback = useAppNotice();
-  const { showNotice } = feedback;
   const capabilities = useRuntimeCapabilities();
   const canPickLocalBrowser = capabilities.canOpenLocalBrowser;
   const [browsers, setBrowsers] = useState<OAuthBrowserOption[]>([]);
   const [browsersLoading, setBrowsersLoading] = useState(canPickLocalBrowser);
   const [selectedBrowser, setSelectedBrowser] = useState(loadOAuthBrowserPreference);
-  const pollingTimers = useRef<Partial<Record<OAuthProviderId, number>>>({});
-  const pollingRequests = useRef<Partial<Record<OAuthProviderId, boolean>>>({});
-  const pollingSessions = useRef<Partial<Record<OAuthProviderId, string>>>({});
-  const credentialSnapshots = useRef<Partial<Record<OAuthProviderId, AuthFileSnapshot>>>({});
 
   useEffect(() => {
     if (!canPickLocalBrowser) {
@@ -184,6 +144,99 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
     return () => { active = false; };
   }, [canPickLocalBrowser]);
 
+  useEffect(() => saveOAuthBrowserPreference(selectedBrowser), [selectedBrowser]);
+
+  const openAuthFiles = useCallback((provider?: string) => {
+    window.dispatchEvent(
+      new CustomEvent('app:navigate', {
+        detail: provider ? { page: 'auth-files', provider } : 'auth-files',
+      }),
+    );
+  }, []);
+
+  return (
+    <section className="page oauth-management-page">
+      <PageHeader
+        className="oauth-topbar"
+        actionsClassName="oauth-topbar-actions"
+        title={t('oauth.tabs.label')}
+        tabs={
+          <Tabs className="oauth-subpage-tabs secondary-page-tabs" aria-label={t('oauth.tabs.label')} value={activeSubpage}
+            onChange={setActiveSubpage}
+            items={oauthSubpages.map(subpage => ({ value: subpage.id, id: `oauth-subpage-tab-${subpage.id}`, panelId: 'oauth-subpage-panel',
+              label: t(subpage.labelKey) }))} />
+        }
+        actions={activeSubpage === 'login' ? (
+          <>
+            {canPickLocalBrowser ? (
+              <label className="oauth-browser-picker">
+                <span>{t('oauth.browser.label')}</span>
+                <Select
+                  value={selectedBrowser}
+                  onChange={(event) => setSelectedBrowser(event.currentTarget.value)}
+                  aria-label={t('oauth.browser.label')}
+                  disabled={browsersLoading}
+                >
+                  {browsersLoading ? <option value="">{t('oauth.browser.detecting')}</option> : null}
+                  {browsers.map((browser) => (
+                    <option value={browser.id} key={browser.id}>
+                      {browser.id === 'default' ? t('oauth.browser.systemDefault') : browser.label}
+                    </option>
+                  ))}
+                  <option value={NO_AUTO_OPEN_BROWSER_ID}>{t('oauth.browser.noAutoOpen')}</option>
+                </Select>
+              </label>
+            ) : null}
+            <button type="button" className="secondary-button compact-button" onClick={notifyPluginResourcesChanged}>
+              <RefreshCw size={15} aria-hidden="true" />{t('common.refresh')}
+            </button>
+          </>
+        ) : undefined}
+      />
+
+      <div
+        className="oauth-subpage-panel"
+        id="oauth-subpage-panel"
+        role="tabpanel"
+        aria-labelledby={`oauth-subpage-tab-${activeSubpage}`}
+      >
+        {activeSubpage === 'login' ? (
+          <OAuthLoginPage
+            onOpenAuthFiles={openAuthFiles}
+            selectedBrowser={selectedBrowser}
+            browsersLoading={browsersLoading}
+          />
+        ) : null}
+        {activeSubpage === 'acp' ? <AcpAccessPage /> : null}
+      </div>
+    </section>
+  );
+}
+
+export function OAuthLoginPage({
+  onOpenAuthFiles,
+  selectedBrowser = NO_AUTO_OPEN_BROWSER_ID,
+  browsersLoading = false,
+}: {
+  onOpenAuthFiles?: (provider?: string) => void;
+  selectedBrowser?: string;
+  browsersLoading?: boolean;
+} = {}) {
+  const { t, locale } = useI18n();
+  const privacy = usePrivacyMask();
+  const [accounts, setAccounts] = useState<Map<string, OAuthAccountSummary[]> | null>(null);
+  const [states, setStates] = useState<Partial<Record<OAuthProviderId, OAuthProviderState>>>(
+    cachedOAuthProviderStates,
+  );
+  const feedback = useAppNotice();
+  const { showNotice } = feedback;
+  const capabilities = useRuntimeCapabilities();
+  const canPickLocalBrowser = capabilities.canOpenLocalBrowser;
+  const pollingTimers = useRef<Partial<Record<OAuthProviderId, number>>>({});
+  const pollingRequests = useRef<Partial<Record<OAuthProviderId, boolean>>>({});
+  const pollingSessions = useRef<Partial<Record<OAuthProviderId, string>>>({});
+  const credentialSnapshots = useRef<Partial<Record<OAuthProviderId, AuthFileSnapshot>>>({});
+
   const loadAccounts = useCallback(async () => {
     try {
       const payload = await managementApi.get('/credentials');
@@ -201,8 +254,6 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
     window.addEventListener(PLUGIN_RESOURCES_REFRESH_EVENT, refresh);
     return () => window.removeEventListener(PLUGIN_RESOURCES_REFRESH_EVENT, refresh);
   }, [loadAccounts]);
-
-  useEffect(() => saveOAuthBrowserPreference(selectedBrowser), [selectedBrowser]);
 
   const updateProviderState = useCallback(
     (provider: OAuthProviderId, next: Partial<OAuthProviderState>) => {
@@ -508,31 +559,6 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
 
   return (
     <section className="page management-page oauth-login-page">
-      <header className="management-header">
-        {canPickLocalBrowser ? (
-          <label className="oauth-browser-picker">
-            <span>{t('oauth.browser.label')}</span>
-            <Select
-              value={selectedBrowser}
-              onChange={(event) => setSelectedBrowser(event.currentTarget.value)}
-              aria-label={t('oauth.browser.label')}
-              disabled={browsersLoading}
-            >
-              {browsersLoading ? <option value="">{t('oauth.browser.detecting')}</option> : null}
-              {browsers.map((browser) => (
-                <option value={browser.id} key={browser.id}>
-                  {browser.id === 'default' ? t('oauth.browser.systemDefault') : browser.label}
-                </option>
-              ))}
-              <option value={NO_AUTO_OPEN_BROWSER_ID}>{t('oauth.browser.noAutoOpen')}</option>
-            </Select>
-          </label>
-        ) : null}
-        <button type="button" className="secondary-button" onClick={notifyPluginResourcesChanged}>
-          <RefreshCw size={16} aria-hidden="true" />{t('common.refresh')}
-        </button>
-      </header>
-
       <FloatingNotice key={feedback.revision} notice={feedback.notice} onDismiss={feedback.clearNotice} />
       <Notice
         tone="info"
@@ -567,130 +593,154 @@ export function OAuthLoginPage({ onOpenAuthFiles }: { onOpenAuthFiles?: (provide
               ? t('oauth.addAccount')
               : t('oauth.signIn');
           const LoginIcon = hasAccounts || state.status === 'success' ? Plus : LogIn;
+          const showFlowHint = (provider.id === 'devin' || provider.id === 'copilot' || provider.id === 'meta')
+            && (Boolean(state.polling) || Boolean(state.url));
+          const hasStatusNotice = Boolean(state.polling) || state.status === 'success' || state.status === 'error';
+          const hasBody = hasAccounts || hasStatusNotice || showFlowHint || Boolean(state.url) || canSubmitCallback;
 
           return (
-            <section className={`panel surface-panel oauth-card${state.polling ? ' is-waiting' : ''}`} key={provider.id}>
-              <div className="provider-title-row">
-                <img
-                  src={provider.icon}
-                  alt=""
-                  className={provider.id === 'devin' ? 'provider-logo devin-logo' : 'provider-logo'}
-                  data-monochrome={provider.id === 'kimi' || provider.id === 'xai' || provider.id === 'copilot' ? 'true' : undefined}
-                />
-                <div>
-                  <h2>{provider.name}</h2>
-                  {accounts === null ? null : hasAccounts ? (
+            <section
+              className={`panel surface-panel oauth-card${state.polling ? ' is-waiting' : ''}${hasBody ? ' has-body' : ''}`}
+              key={provider.id}
+            >
+              <div className="oauth-card-head">
+                <div className="provider-title-row">
+                  <div className="oauth-provider-icon">
+                    <img
+                      src={provider.icon}
+                      alt=""
+                      className={provider.id === 'devin' ? 'provider-logo devin-logo' : 'provider-logo'}
+                      data-monochrome={provider.id === 'kimi' || provider.id === 'xai' || provider.id === 'copilot' ? 'true' : undefined}
+                    />
+                  </div>
+                  <div className="oauth-provider-meta">
+                    <h2 title={provider.name}>{provider.name}</h2>
+                    {accounts === null ? null : hasAccounts ? (
+                      <button
+                        type="button"
+                        className="oauth-account-count has-accounts"
+                        onClick={() => onOpenAuthFiles?.(provider.id)}
+                        disabled={!onOpenAuthFiles}
+                        title={t('oauth.accounts.view', { provider: provider.name })}
+                      >
+                        <UserRound size={12} aria-hidden="true" />
+                        {providerAccounts.length === 1
+                          ? t('oauth.accounts.one')
+                          : t('oauth.accounts.count', { count: providerAccounts.length })}
+                        {onOpenAuthFiles ? <ChevronRight size={12} aria-hidden="true" /> : null}
+                      </button>
+                    ) : (
+                      <span className="oauth-account-count">{t('oauth.accounts.none')}</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="button-row management-card-actions">
+                  <button
+                    type="button"
+                    className="primary-button compact-button"
+                    disabled={Boolean(state.polling) || browsersLoading}
+                    title={browsersLoading ? t('oauth.browser.detecting') : undefined}
+                    onClick={() => void startLogin(provider.id)}
+                  >
+                    {state.polling || browsersLoading ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <LoginIcon size={15} aria-hidden="true" />}
+                    {loginLabel}
+                  </button>
+                  {state.url ? (
                     <button
                       type="button"
-                      className="oauth-account-count has-accounts"
-                      onClick={() => onOpenAuthFiles?.(provider.id)}
-                      disabled={!onOpenAuthFiles}
-                      title={t('oauth.accounts.view', { provider: provider.name })}
+                      className="secondary-button compact-button"
+                      disabled={browsersLoading || state.refreshing}
+                      onClick={() => void refreshLoginLink(provider.id)}
                     >
-                      <UserRound size={13} aria-hidden="true" />
-                      {providerAccounts.length === 1
-                        ? t('oauth.accounts.one')
-                        : t('oauth.accounts.count', { count: providerAccounts.length })}
-                      {onOpenAuthFiles ? <ChevronRight size={13} aria-hidden="true" /> : null}
+                      <RefreshCw size={15} className={state.refreshing ? 'spin' : undefined} aria-hidden="true" />
+                      {state.refreshing ? t('oauth.refreshingLink') : t('oauth.refreshLink')}
                     </button>
-                  ) : (
-                    <span className="oauth-account-count">{t('oauth.accounts.none')}</span>
-                  )}
+                  ) : null}
                 </div>
               </div>
 
-              <div className="oauth-card-body">
-                {hasAccounts ? (
-                  <ul className="oauth-account-list" aria-label={t('oauth.accounts.listLabel', { provider: provider.name })}>
-                    {providerAccounts.slice(0, OAUTH_ACCOUNT_PREVIEW_LIMIT).map((account) => {
-                      const label = privacy.text(account.label, account.identities);
-                      const itemClass = [
-                        account.disabled ? 'disabled' : '',
-                        account.tone ? `tone-${account.tone}` : '',
-                      ].filter(Boolean).join(' ') || undefined;
-                      return (
-                        <li key={account.name} className={itemClass} title={account.disabled ? `${label} · ${t('oauth.accounts.disabled')}` : label}>
-                          {label}
-                        </li>
-                      );
-                    })}
-                    {providerAccounts.length > OAUTH_ACCOUNT_PREVIEW_LIMIT ? (
-                      <li className="more">{t('oauth.accounts.more', { count: providerAccounts.length - OAUTH_ACCOUNT_PREVIEW_LIMIT })}</li>
-                    ) : null}
-                  </ul>
-                ) : null}
-                {state.polling ? (
-                  <Notice tone="info" icon={<LoaderCircle size={15} className="spin" />}>{t('oauth.flow.waiting')}</Notice>
-                ) : state.status === 'success' ? (
-                  <Notice tone="success" icon={<CircleCheck size={15} />}>{t('oauth.flow.success')}</Notice>
-                ) : state.status === 'error' ? (
-                  <Notice tone="error" icon={<CircleAlert size={15} />}>{t('oauth.flow.error', { error: privacy.text(state.error || t('oauth.authFailed')) })}</Notice>
-                ) : null}
-                {provider.id === 'devin' || provider.id === 'copilot' || provider.id === 'meta' ? (
-                  <p className="oauth-hint">
-                    {t(provider.id === 'devin' ? 'oauth.devinHint' : provider.id === 'copilot' ? 'oauth.copilotHint' : 'oauth.metaHint')}
-                  </p>
-                ) : null}
-                {state.url ? (
-                  <div className="oauth-auth-url-box surface-sunken">
-                    <div className="oauth-auth-url-label">{t('oauth.authorizationLink')}</div>
-                    <div className="oauth-auth-url-value" title={state.url}>{state.url}</div>
-                    <div className="oauth-auth-url-actions">
-                      <button type="button" className="secondary-button compact-button" onClick={() => void copyAuthUrl(state.url)}>
-                        <Copy size={15} aria-hidden="true" />{t('oauth.copyLink')}
-                      </button>
-                      <button type="button" className="secondary-button compact-button" onClick={() => void openAuthUrl(state.url)}>
-                        <ExternalLink size={15} aria-hidden="true" />{t('oauth.openLink')}
-                      </button>
-                    </div>
-                    {state.userCode ? (
-                      <div className="oauth-device-code-box">
-                        <div className="oauth-auth-url-label">{t('oauth.deviceCodeLabel')}</div>
-                        <div className="oauth-device-code-value">{state.userCode}</div>
-                        <button type="button" className="secondary-button compact-button" onClick={() => void copyDeviceCode(state.userCode)}>
-                          <Copy size={15} aria-hidden="true" />{t('oauth.copyDeviceCode')}
+              {hasBody ? (
+                <div className="oauth-card-body">
+                  {hasAccounts ? (
+                    <ul className="oauth-account-list" aria-label={t('oauth.accounts.listLabel', { provider: provider.name })}>
+                      {providerAccounts.slice(0, OAUTH_ACCOUNT_PREVIEW_LIMIT).map((account) => {
+                        const label = privacy.text(account.label, account.identities);
+                        const itemClass = [
+                          account.disabled ? 'disabled' : '',
+                          account.tone ? `tone-${account.tone}` : '',
+                        ].filter(Boolean).join(' ') || undefined;
+                        return (
+                          <li key={account.name} className={itemClass} title={account.disabled ? `${label} · ${t('oauth.accounts.disabled')}` : label}>
+                            {label}
+                          </li>
+                        );
+                      })}
+                      {providerAccounts.length > OAUTH_ACCOUNT_PREVIEW_LIMIT ? (
+                        <li className="more">{t('oauth.accounts.more', { count: providerAccounts.length - OAUTH_ACCOUNT_PREVIEW_LIMIT })}</li>
+                      ) : null}
+                    </ul>
+                  ) : null}
+                  {state.polling ? (
+                    <Notice tone="info" icon={<LoaderCircle size={15} className="spin" />}>{t('oauth.flow.waiting')}</Notice>
+                  ) : state.status === 'success' ? (
+                    <Notice tone="success" icon={<CircleCheck size={15} />}>{t('oauth.flow.success')}</Notice>
+                  ) : state.status === 'error' ? (
+                    <Notice tone="error" icon={<CircleAlert size={15} />}>{t('oauth.flow.error', { error: privacy.text(state.error || t('oauth.authFailed')) })}</Notice>
+                  ) : null}
+                  {showFlowHint ? (
+                    <p className="oauth-hint">
+                      {t(provider.id === 'devin' ? 'oauth.devinHint' : provider.id === 'copilot' ? 'oauth.copilotHint' : 'oauth.metaHint')}
+                    </p>
+                  ) : null}
+                  {state.url ? (
+                    <div className="oauth-auth-url-box surface-sunken">
+                      <div className="oauth-auth-url-label">{t('oauth.authorizationLink')}</div>
+                      <div className="oauth-auth-url-value" title={state.url}>{state.url}</div>
+                      <div className="oauth-auth-url-actions">
+                        <button type="button" className="secondary-button compact-button" onClick={() => void copyAuthUrl(state.url)}>
+                          <Copy size={15} aria-hidden="true" />{t('oauth.copyLink')}
+                        </button>
+                        <button type="button" className="secondary-button compact-button" onClick={() => void openAuthUrl(state.url)}>
+                          <ExternalLink size={15} aria-hidden="true" />{t('oauth.openLink')}
                         </button>
                       </div>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {canSubmitCallback ? (
-                  <div className="oauth-callback-block">
-                    <div className="oauth-callback-row">
-                      <input
-                        value={state.callbackUrl ?? ''}
-                        onChange={(event) => {
-                          const value = event.currentTarget.value;
-                          updateProviderState(provider.id, {
-                            callbackUrl: value,
-                            callbackStatus: undefined,
-                            callbackError: undefined,
-                          });
-                        }}
-                        placeholder={provider.id === 'xai' ? t('oauth.xaiCallbackPlaceholder') : t('oauth.callbackPlaceholder')}
-                      />
-                      <button type="button" className="secondary-button" disabled={state.callbackSubmitting} onClick={() => void submitCallback(provider.id)}>
-                        {state.callbackSubmitting ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
-                        {t('oauth.submitCallback')}
-                      </button>
+                      {state.userCode ? (
+                        <div className="oauth-device-code-box">
+                          <div className="oauth-auth-url-label">{t('oauth.deviceCodeLabel')}</div>
+                          <div className="oauth-device-code-value">{state.userCode}</div>
+                          <button type="button" className="secondary-button compact-button" onClick={() => void copyDeviceCode(state.userCode)}>
+                            <Copy size={15} aria-hidden="true" />{t('oauth.copyDeviceCode')}
+                          </button>
+                        </div>
+                      ) : null}
                     </div>
-                  </div>
-                ) : null}
-              </div>
+                  ) : null}
 
-              <div className="button-row management-card-actions">
-                <button type="button" className="primary-button" disabled={Boolean(state.polling) || browsersLoading} title={browsersLoading ? t('oauth.browser.detecting') : undefined} onClick={() => void startLogin(provider.id)}>
-                  {state.polling || browsersLoading ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <LoginIcon size={16} aria-hidden="true" />}
-                  {loginLabel}
-                </button>
-                {state.url ? (
-                  <button type="button" className="secondary-button" disabled={browsersLoading || state.refreshing} onClick={() => void refreshLoginLink(provider.id)}>
-                    <RefreshCw size={16} className={state.refreshing ? 'spin' : undefined} aria-hidden="true" />
-                    {state.refreshing ? t('oauth.refreshingLink') : t('oauth.refreshLink')}
-                  </button>
-                ) : null}
-              </div>
+                  {canSubmitCallback ? (
+                    <div className="oauth-callback-block">
+                      <div className="oauth-callback-row">
+                        <input
+                          value={state.callbackUrl ?? ''}
+                          onChange={(event) => {
+                            const value = event.currentTarget.value;
+                            updateProviderState(provider.id, {
+                              callbackUrl: value,
+                              callbackStatus: undefined,
+                              callbackError: undefined,
+                            });
+                          }}
+                          placeholder={provider.id === 'xai' ? t('oauth.xaiCallbackPlaceholder') : t('oauth.callbackPlaceholder')}
+                        />
+                        <button type="button" className="secondary-button" disabled={state.callbackSubmitting} onClick={() => void submitCallback(provider.id)}>
+                          {state.callbackSubmitting ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
+                          {t('oauth.submitCallback')}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </section>
           );
         })}

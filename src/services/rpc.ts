@@ -19,11 +19,30 @@ export type RuntimeCapabilities = {
   dataDir: string;
 };
 
+export type WebAuthMode = 'password' | 'none';
+
 export type WebAuthStatus = {
   mode: 'desktop' | 'webui' | 'browser';
   authRequired: boolean;
   authenticated: boolean;
+  authMode: WebAuthMode;
   version: string;
+};
+
+export type WebUiSettingSource = 'cli' | 'env' | 'file' | 'default';
+
+export type WebUiNetworkSettings = {
+  activeHost: string;
+  activePort: number;
+  savedHost: string;
+  savedPort: number;
+  hostSource: WebUiSettingSource;
+  portSource: WebUiSettingSource;
+  allowLan: boolean;
+  noAuth: boolean;
+  tlsEnabled: boolean;
+  restartRequired: boolean;
+  configPath: string;
 };
 
 export type ServerPathEntry = {
@@ -88,6 +107,7 @@ let authSnapshot: WebAuthStatus = {
   mode: nativeIsTauri() ? 'desktop' : 'browser',
   authRequired: false,
   authenticated: nativeIsTauri(),
+  authMode: 'none',
   version: '',
 };
 let capabilitiesSnapshot: RuntimeCapabilities = DEFAULT_DESKTOP_CAPABILITIES;
@@ -108,6 +128,7 @@ function setAuthSnapshot(next: WebAuthStatus) {
     authSnapshot.mode === next.mode
     && authSnapshot.authRequired === next.authRequired
     && authSnapshot.authenticated === next.authenticated
+    && authSnapshot.authMode === next.authMode
     && authSnapshot.version === next.version
   ) {
     return;
@@ -185,6 +206,7 @@ export async function initializeRuntimeTransport(): Promise<WebAuthStatus> {
       mode: 'desktop',
       authRequired: false,
       authenticated: true,
+      authMode: 'none',
       version: '',
     });
     void loadRuntimeCapabilities();
@@ -207,10 +229,19 @@ export async function initializeRuntimeTransport(): Promise<WebAuthStatus> {
         const data = (await response.json()) as Partial<WebAuthStatus>;
         if (data && data.mode === 'webui') {
           webUiDetected = true;
+          const authRequired = Boolean(data.authRequired);
+          const rawAuthMode = data.authMode;
+          const authMode: WebAuthMode =
+            rawAuthMode === 'password' || rawAuthMode === 'none'
+              ? rawAuthMode
+              : authRequired
+                ? 'password'
+                : 'none';
           const next: WebAuthStatus = {
             mode: 'webui',
-            authRequired: Boolean(data.authRequired),
+            authRequired,
             authenticated: Boolean(data.authenticated),
+            authMode,
             version: typeof data.version === 'string' ? data.version : '',
           };
           setAuthSnapshot(next);
@@ -357,8 +388,33 @@ export async function listen<T>(
   };
 }
 
+type MockWebAuthHandler = {
+  initialStatus: WebAuthStatus;
+  login: (password: string) => Promise<void>;
+  logout: () => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+};
+
+let mockWebAuthHandler: MockWebAuthHandler | null = null;
+
+export function registerMockWebAuth(handler: MockWebAuthHandler | null): void {
+  mockWebAuthHandler = handler;
+  if (handler) {
+    setAuthSnapshot(handler.initialStatus);
+  }
+}
+
 export const webAuth = {
-  async login(password: string): Promise<void> {
+  async login(password: string, remember = false): Promise<void> {
+    if (mockWebAuthHandler) {
+      await mockWebAuthHandler.login(password);
+      setAuthSnapshot({
+        ...authSnapshot,
+        mode: 'webui',
+        authenticated: true,
+      });
+      return;
+    }
     const response = await fetch('/api/auth/login', {
       method: 'POST',
       credentials: 'same-origin',
@@ -366,7 +422,7 @@ export const webAuth = {
         'Content-Type': 'application/json',
         'X-ECPA-Client': 'webui',
       },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ password, remember }),
     });
     const body = (await response.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
     if (!response.ok || !body?.ok) {
@@ -382,6 +438,14 @@ export const webAuth = {
   },
 
   async logout(): Promise<void> {
+    if (mockWebAuthHandler) {
+      await mockWebAuthHandler.logout();
+      setAuthSnapshot({
+        ...authSnapshot,
+        authenticated: !authSnapshot.authRequired,
+      });
+      return;
+    }
     closeSseStream();
     await fetch('/api/auth/logout', {
       method: 'POST',
@@ -397,6 +461,10 @@ export const webAuth = {
   },
 
   async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    if (mockWebAuthHandler) {
+      await mockWebAuthHandler.changePassword(currentPassword, newPassword);
+      return;
+    }
     const response = await fetch('/api/auth/password', {
       method: 'POST',
       credentials: 'same-origin',
@@ -414,6 +482,76 @@ export const webAuth = {
     if (!response.ok || !body?.ok) {
       throw new Error(body?.error || `Failed to update password (${response.status})`);
     }
+  },
+};
+
+type MockWebServerNetworkHandler = {
+  get: () => Promise<WebUiNetworkSettings>;
+  save: (host: string, port: number) => Promise<WebUiNetworkSettings>;
+};
+
+let mockWebServerNetworkHandler: MockWebServerNetworkHandler | null = null;
+
+export function registerMockWebServerNetwork(handler: MockWebServerNetworkHandler | null): void {
+  mockWebServerNetworkHandler = handler;
+}
+
+export const hasWebServerNetworkSettings = (): boolean =>
+  isWebUi() || mockWebServerNetworkHandler !== null;
+
+export const webServer = {
+  async getNetworkSettings(): Promise<WebUiNetworkSettings> {
+    if (mockWebServerNetworkHandler) {
+      return mockWebServerNetworkHandler.get();
+    }
+    const response = await fetch('/api/webui/network', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {
+        'X-ECPA-Client': 'webui',
+      },
+    });
+    if (response.status === 401) {
+      markWebUnauthenticated();
+      throw new Error('Authentication required');
+    }
+    const body = (await response.json().catch(() => null)) as {
+      ok?: boolean;
+      data?: WebUiNetworkSettings;
+      error?: string;
+    } | null;
+    if (!response.ok || !body?.ok || !body.data) {
+      throw new Error(body?.error || `Failed to load WebUI network settings (${response.status})`);
+    }
+    return body.data;
+  },
+
+  async saveNetworkSettings(host: string, port: number): Promise<WebUiNetworkSettings> {
+    if (mockWebServerNetworkHandler) {
+      return mockWebServerNetworkHandler.save(host, port);
+    }
+    const response = await fetch('/api/webui/network', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-ECPA-Client': 'webui',
+      },
+      body: JSON.stringify({ host, port }),
+    });
+    if (response.status === 401) {
+      markWebUnauthenticated();
+      throw new Error('Authentication required');
+    }
+    const body = (await response.json().catch(() => null)) as {
+      ok?: boolean;
+      data?: WebUiNetworkSettings;
+      error?: string;
+    } | null;
+    if (!response.ok || !body?.ok || !body.data) {
+      throw new Error(body?.error || `Failed to save WebUI network settings (${response.status})`);
+    }
+    return body.data;
   },
 };
 

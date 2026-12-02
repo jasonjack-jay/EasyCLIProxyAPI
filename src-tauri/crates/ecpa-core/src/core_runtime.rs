@@ -13,7 +13,7 @@ pub fn lock_core_operation(
     Ok(guard)
 }
 
-pub(crate) struct CoreChild {
+pub struct CoreChild {
     child: Child,
     detached: bool,
     #[cfg(windows)]
@@ -81,7 +81,7 @@ static CORE_PROCESS_SPAWNER: LazyLock<Result<std::sync::mpsc::Sender<CoreSpawnRe
         Ok(sender)
     });
 
-pub(crate) fn spawn_core_child(command: Command) -> Result<CoreChild, String> {
+pub fn spawn_core_child(command: Command) -> Result<CoreChild, String> {
     #[cfg(target_os = "linux")]
     let child = spawn_core_child_on_lifetime_thread(command)?;
 
@@ -262,7 +262,7 @@ pub(crate) async fn fetch_core_versions_from_source(
                 reqwest::header::ACCEPT,
                 "application/atom+xml,application/xml,text/xml",
             )
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .header(reqwest::header::USER_AGENT, cpa_user_agent())
             .send()
             .await
             .map_err(|error| error.to_string())?
@@ -289,7 +289,7 @@ async fn fetch_core_version_list(
     client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(reqwest::header::USER_AGENT, cpa_user_agent())
         .send()
         .await
         .map_err(|error| format!("Failed to query CPA kernel versions: {error}"))?
@@ -1053,7 +1053,7 @@ pub(crate) async fn fetch_release_from_gitcode(
     let release = client
         .get(release_url)
         .header(reqwest::header::ACCEPT, "application/json")
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(reqwest::header::USER_AGENT, cpa_user_agent())
         .send()
         .await
         .map_err(|error| format!("Failed to query latest GitCode kernel release: {error}"))?
@@ -1074,7 +1074,7 @@ pub(crate) async fn fetch_release_from_page(
     let response = client
         .get(release_page_url)
         .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(reqwest::header::USER_AGENT, cpa_user_agent())
         .send()
         .await
         .map_err(|err| format!("GitHub release page request failed: {err}"))?;
@@ -1108,7 +1108,7 @@ pub(crate) async fn fetch_release_from_atom(
             reqwest::header::ACCEPT,
             "application/atom+xml,application/xml,text/xml",
         )
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(reqwest::header::USER_AGENT, cpa_user_agent())
         .send()
         .await
         .map_err(|err| format!("GitHub Atom feed request failed: {err}"))?;
@@ -1322,7 +1322,7 @@ pub(crate) async fn fetch_release_cancelable(
     }
 }
 
-pub(crate) fn apply_configured_proxy(
+pub fn apply_configured_proxy(
     builder: reqwest::ClientBuilder,
     proxy_url: &str,
 ) -> Result<reqwest::ClientBuilder, String> {
@@ -1504,7 +1504,7 @@ pub(crate) async fn download_asset_inner(
 
     let request = client
         .get(url)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header(reqwest::header::USER_AGENT, cpa_user_agent())
         .send();
     let response = tokio::select! {
         response = request => response.map_err(|err| format!("Failed to download kernel archive: {err}"))?,
@@ -1661,9 +1661,12 @@ pub(crate) fn is_management_port_open(port: u16) -> bool {
 
 fn core_management_address(listen_host: &str, port: u16) -> Result<SocketAddr, String> {
     let host = core_connect_host(listen_host);
-    let ip = host
-        .parse::<IpAddr>()
-        .map_err(|_| format!("Invalid core listen IP: {listen_host}"))?;
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse::<IpAddr>()
+            .map_err(|_| format!("Invalid core listen IP: {listen_host}"))?
+    };
     Ok(SocketAddr::new(ip, port))
 }
 
@@ -1888,6 +1891,7 @@ pub(crate) fn start_core_process_inner(
     let child = start_once().map_err(|failure| failure.message(&log_path))?;
 
     process_state.store_child(child)?;
+    process_state.set_active_endpoint(effective_config.host, effective_config.port);
     Ok(())
 }
 
@@ -2072,7 +2076,7 @@ fn configure_child_lifetime(command: &mut Command) {
     let _ = command;
 }
 
-pub(crate) fn configure_background_command(command: &mut Command) {
+pub fn configure_background_command(command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2085,7 +2089,7 @@ pub(crate) fn configure_background_command(command: &mut Command) {
     let _ = command;
 }
 
-pub(crate) fn configure_networked_command(command: &mut Command, proxy_url: &str) {
+pub fn configure_networked_command(command: &mut Command, proxy_url: &str) {
     let proxy_url = proxy_url.trim();
     for variable in [
         "HTTP_PROXY",
@@ -2112,6 +2116,7 @@ pub(crate) fn stop_core_process_inner(process_state: &CoreProcessState) -> Resul
 
 pub(crate) fn stop_core_processes(process_state: &CoreProcessState, include_untracked: bool) -> Result<(), String> {
     process_state.recovery.cancel();
+    process_state.clear_active_endpoint();
     let mut stopped_any = false;
     let mut errors = Vec::new();
 
@@ -2159,11 +2164,11 @@ pub(crate) fn stop_core_processes(process_state: &CoreProcessState, include_untr
     }
 }
 
-pub(crate) fn core_install_dir() -> Result<PathBuf, String> {
+pub fn core_install_dir() -> Result<PathBuf, String> {
     Ok(core_base_dir()?.join("cpa-core"))
 }
 
-pub(crate) fn executable_dir() -> Result<PathBuf, String> {
+pub fn executable_dir() -> Result<PathBuf, String> {
     let exe_path = env::current_exe().map_err(|err| format!("Failed to read current executable path: {err}"))?;
     exe_path
         .parent()
@@ -2776,10 +2781,19 @@ pub(crate) fn adopt_existing_core_processes(
         }
     }
     process_state.adopt_process_ids(&binary_path, process_ids.clone())?;
-    Ok(process_ids
+    let alive = process_ids
         .into_iter()
         .filter(|process_id| is_process_alive(*process_id))
-        .collect())
+        .collect::<Vec<_>>();
+    if alive.is_empty() {
+        process_state.clear_active_endpoint();
+    } else {
+        let (host, port) = read_installed_core_config_settings()
+            .map(|settings| (settings.host, settings.port))
+            .unwrap_or_else(|_| (config.host.clone(), config.port));
+        process_state.set_active_endpoint(host, port);
+    }
+    Ok(alive)
 }
 
 pub(crate) fn prepare_core_for_app_update(process_state: &CoreProcessState) -> Result<(), String> {
@@ -2902,7 +2916,7 @@ pub(crate) fn close_windows_handle(handle: isize) {
     }
 }
 
-pub(crate) fn terminate_child(child: &mut Child) -> Result<(), String> {
+pub fn terminate_child(child: &mut Child) -> Result<(), String> {
     if child
         .try_wait()
         .map_err(|error| format!("Failed to check CPA kernel process status: {error}"))?
@@ -3513,7 +3527,7 @@ pub(crate) fn checked_archive_path(base_dir: &Path, entry_path: &Path) -> Result
     Ok(base_dir.join(entry_path))
 }
 
-pub(crate) fn is_zip_symlink(file: &zip::read::ZipFile<'_>) -> bool {
+pub fn is_zip_symlink(file: &zip::read::ZipFile<'_>) -> bool {
     file.unix_mode()
         .map(|mode| mode & 0o170000 == 0o120000)
         .unwrap_or(false)

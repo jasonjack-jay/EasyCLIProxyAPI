@@ -33,6 +33,11 @@ export type BrowserMockRuntime = {
   invoke: (command: string, payload?: unknown) => Promise<unknown>;
 };
 
+export type BrowserMockNetworkOptions = {
+  host?: string;
+  lanIp?: string | null;
+};
+
 const SCENARIOS = new Set<BrowserMockScenario>(['running', 'stopped', 'empty', 'error']);
 const BUNDLED_CORE = { version: '7.3.15', assetName: 'CLIProxyAPI_7.3.15_windows_amd64.zip' };
 const MOCK_CUSTOM_THEME = {
@@ -550,6 +555,7 @@ function createState(scenario: BrowserMockScenario) {
   };
   return {
     scenario,
+    managementSecretKey: 'webui-mock-preview-0123456789abcdef0123456789abcdef',
     coreStatus: createCoreStatus(scenario),
     guiSettings: {
       host: '127.0.0.1',
@@ -572,6 +578,9 @@ function createState(scenario: BrowserMockScenario) {
       requestLog: false,
       pluginsEnabled: false,
       managementSecretConfigured: true,
+      managementSecretIsLegacyDefault: false,
+      managementSecretReadable: true,
+      managementSecretMasked: 'we••••••ef' as string | null,
       host: '127.0.0.1',
       port: 8317,
       allowLan: false,
@@ -1414,9 +1423,16 @@ export function createBrowserMockRuntime(
   delayMs = 0,
   pluginPages = 0,
   onPluginWebview?: (state: PluginWebviewMockState) => void,
+  networkOptions?: BrowserMockNetworkOptions,
 ): BrowserMockRuntime {
   const claudePromptEditors = new Map<string, { overridesEnabled?: boolean | null }>();
   const state = createState(scenario);
+  if (networkOptions?.host !== undefined) {
+    updateCoreConfig(state, { settings: { host: networkOptions.host } });
+  }
+  const mockLanIpv4 = networkOptions && 'lanIp' in networkOptions
+    ? networkOptions.lanIp
+    : '192.168.100.100';
   const acp: AcpStatus = {
     executable: 'C:/Users/demo/AppData/Local/agy/bin/agy.exe', profile: 'C:/ECPA/acp/antigravity',
     authenticated: false, busy: false, operation: '', models: [], selectedModel: '', error: null, latestProbe: null, upstreamEnabled: false, upstreamUrl: null,
@@ -1550,7 +1566,13 @@ export function createBrowserMockRuntime(
     }, 4200);
   }
   let configVersion = 1;
-  const configDocument: ConfigDocument = { yaml: initialMockConfigYaml, etag: `"${'1'.padStart(64, '0')}"`, remarks: [], remarksUnavailable: false };
+  const configDocument: ConfigDocument = {
+    yaml: initialMockConfigYaml,
+    etag: `"${'1'.padStart(64, '0')}"`,
+    remarks: [],
+    remarksUnavailable: false,
+    source: 'managementApi',
+  };
   let reverseProxyConfig = {
     enabled: false,
     listenHost: '0.0.0.0',
@@ -1703,9 +1725,44 @@ export function createBrowserMockRuntime(
       case 'read_cpa_config_document':
       case 'save_cpa_config_document': {
         if (payload.revision !== 0) throw 'targetChanged';
+        const localFallbackEtag = (version: number) => `"local-yaml-sha256:${version.toString(16).padStart(64, '0')}"`;
+        const localFallbackDocument = (): ConfigDocument => ({
+          ...clone(configDocument),
+          etag: localFallbackEtag(configVersion),
+          source: 'localYamlFallback',
+          localFilePath: '/mock/cpa/config.yaml',
+        });
+        const isLocalFallbackSave = command === 'save_cpa_config_document'
+          && typeof payload.etag === 'string'
+          && payload.etag.startsWith('"local-yaml-sha256:');
+        if (command === 'read_cpa_config_document') {
+          if (scenario === 'error') return localFallbackDocument();
+          if (!state.coreStatus.ready) throw 'startCore';
+          return clone(configDocument);
+        }
+        if (isLocalFallbackSave) {
+          if (!state.coreStatus.ready && scenario !== 'error') throw 'startCore';
+          if (payload.etag !== localFallbackEtag(configVersion)) throw 'conflict';
+          if (typeof payload.yaml !== 'string') throw 'rejected';
+          if (payload.yaml !== configDocument.yaml) {
+            configDocument.yaml = payload.yaml;
+            configDocument.etag = `"${(++configVersion).toString(16).padStart(64, '0')}"`;
+          }
+          for (const { key, remark } of (payload.remarks ?? []) as KeyRemark[]) {
+            configDocument.remarks = configDocument.remarks.filter(entry => entry.key !== key);
+            if (remark) configDocument.remarks.push({ key, remark });
+          }
+          const recovered = scenario !== 'error';
+          return {
+            document: recovered ? clone(configDocument) : localFallbackDocument(),
+            restartRequired: false,
+            syncFailed: false,
+            remarksFailed: false,
+            readbackChanged: false,
+          };
+        }
         if (scenario === 'error') throw 'unavailable';
         if (!state.coreStatus.ready) throw 'startCore';
-        if (command === 'read_cpa_config_document') return clone(configDocument);
         if (payload.etag !== configDocument.etag) throw 'conflict';
         if (typeof payload.yaml !== 'string') throw 'rejected';
         if (payload.yaml !== configDocument.yaml) {
@@ -1883,12 +1940,26 @@ export function createBrowserMockRuntime(
         state.coreConfig.apiKeys = state.coreConfig.apiKeys.filter((item) => item.apiKey !== payload.apiKey);
         return clone(state.coreConfig);
       }
+      case 'get_core_management_secret_key': {
+        return state.coreConfig.managementSecretConfigured ? state.managementSecretKey : null;
+      }
       case 'set_core_management_secret_key': {
-        state.coreConfig.managementSecretConfigured = true;
+        const nextSecret = readString(payload.secretKey).trim();
+        state.managementSecretKey = nextSecret;
+        state.coreConfig.managementSecretConfigured = Boolean(nextSecret);
+        state.coreConfig.managementSecretIsLegacyDefault = nextSecret === '123456';
+        state.coreConfig.managementSecretReadable = Boolean(nextSecret);
+        state.coreConfig.managementSecretMasked = nextSecret
+          ? (nextSecret.length < 4 ? '••••••••' : `${nextSecret.slice(0, 2)}••••••${nextSecret.slice(-2)}`)
+          : null;
         return clone(state.coreConfig);
       }
       case 'clear_core_management_secret_key': {
+        state.managementSecretKey = '';
         state.coreConfig.managementSecretConfigured = false;
+        state.coreConfig.managementSecretIsLegacyDefault = false;
+        state.coreConfig.managementSecretReadable = false;
+        state.coreConfig.managementSecretMasked = null;
         return clone(state.coreConfig);
       }
 
@@ -2635,7 +2706,7 @@ export function createBrowserMockRuntime(
       case 'apply_codex_session_index_cleanup': return { prunedEntries: asArray(asObject(payload.request).threadIds).length, backupPath: 'C:\\Users\\Mock\\.codex\\backups\\index.json' };
 
       case 'get_codex_cli_daemon_running': return true;
-      case 'get_lan_ipv4': return ['192.168.100.100'];
+      case 'get_lan_ipv4': return mockLanIpv4 ? [mockLanIpv4] : [];
       case 'reverse_proxy_get_state': return reverseProxyState();
       case 'reverse_proxy_apply':
       case 'reverse_proxy_start': {
